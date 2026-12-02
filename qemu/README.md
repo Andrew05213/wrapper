@@ -51,7 +51,8 @@ on KVM, HVF or WHPX.
 ## Acceleration
 
 - Linux: auto-detect KVM.
-- macOS: try HVF, fall back to TCG.
+- macOS: default to TCG. Apple Silicon runs the x86_64 guest through software
+  emulation.
 - Windows: try WHPX, fall back to TCG.
 
 Force acceleration:
@@ -86,6 +87,13 @@ Windows WHPX uses:
 
 ## QEMU lookup order
 
+Linux, Windows and Android look up QEMU in this order:
+
 1. `--qemu-bin` / `QEMU_BIN`
 2. `qemu/bin/`
 3. `PATH`
+
+On macOS, install QEMU with `brew install qemu`. The launcher tries the explicit
+override, `PATH`, the standard Homebrew `bin/` for the host architecture, then
+the bundled binary from an older archive if present. The Mac package contains
+the launcher and x86_64 guest assets.

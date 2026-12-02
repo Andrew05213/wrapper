@@ -2,7 +2,9 @@
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 
@@ -76,6 +78,45 @@ print(json.dumps(sys.argv[1:]))
         result = self.run_launcher('--tb-size')
         self.assertNotEqual(result.returncode, 0)
         self.assertIn('requires a value', result.stderr)
+
+    def test_explicit_qemu_overrides_environment(self):
+        self.qemu_args('--accel', 'tcg', QEMU_BIN='/nonexistent/qemu-system-x86_64')
+
+    @unittest.skipUnless(sys.platform == 'darwin', 'macOS launcher lookup')
+    def test_macos_prefers_system_qemu_and_resolves_launcher_symlink(self):
+        with tempfile.TemporaryDirectory(dir=self.work) as directory:
+            fixture = Path(directory)
+            package = fixture / 'mac package'
+            assets = package / 'qemu'
+            (assets / 'bin').mkdir(parents=True)
+            bundled = assets / 'bin' / 'qemu-system-x86_64'
+            bundled.write_text('#!/bin/sh\nexit 42\n')
+            bundled.chmod(0o755)
+            launcher = package / 'wrapper-lite-qemu'
+            shutil.copy2(self.binary, launcher)
+            alias = fixture / 'launch'
+            alias.symlink_to(launcher)
+
+            unusable_path = fixture / 'unusable'
+            unusable_path.mkdir()
+            (unusable_path / bundled.name).touch()
+            system_path = fixture / 'system'
+            system_path.mkdir()
+            system_qemu = system_path / bundled.name
+            system_qemu.symlink_to(self.fake)
+            env = os.environ.copy()
+            for key in ('QEMU_BIN', 'LITE_QEMU_ACCEL', 'LITE_QEMU_TB_SIZE'):
+                env.pop(key, None)
+            env['PATH'] = os.pathsep.join([str(unusable_path), str(system_path), env['PATH']])
+            result = subprocess.run([str(alias)], cwd=fixture, env=env,
+                                    text=True, capture_output=True, timeout=10)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn(f'qemu={system_qemu}', result.stderr)
+            args = json.loads(result.stdout)
+            self.assertIn('tcg,tb-size=64', args)
+            self.assertNotIn('-L', args)
+            self.assertEqual(Path(args[args.index('-kernel') + 1]),
+                             assets.resolve() / 'vmlinuz-lite-qemu')
 
     def test_network_environment_reaches_guest_and_cli_wins(self):
         capture = self.work / 'guest-args'

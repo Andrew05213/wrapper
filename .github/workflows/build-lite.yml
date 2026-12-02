@@ -3,7 +3,18 @@ name: build-lite
 on:
   push:
     branches: [ lite ]
+  pull_request:
+    branches: [ work ]
+    paths:
+      - '.github/workflows/build-lite.yml'
+      - 'wrapper-lite-qemu.cpp'
+      - 'qemu/**'
+      - 'tests/test_qemu_launcher.py'
+      - 'tests/smoke_macos_qemu_package.py'
   workflow_dispatch:
+
+permissions:
+  contents: read
 
 jobs:
   build-wrapper-lite:
@@ -18,7 +29,10 @@ jobs:
       - name: Install host build tools
         run: |
           sudo apt-get update
-          sudo apt-get install -y build-essential cmake unzip git aria2
+          sudo apt-get install -y build-essential cmake unzip git aria2 cpio e2fsprogs
+          if [[ "$GITHUB_EVENT_NAME" == 'pull_request' ]]; then
+            sudo apt-get install -y linux-image-generic
+          fi
 
       - name: Download Android NDK r23b
         run: |
@@ -32,17 +46,28 @@ jobs:
 
       - name: Configure and build wrapper-lite (Release)
         run: |
-          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
-          cmake --build build --target wrapper_lite_exe wrapper_lite_rootless_exe -j$(nproc)
-          cmake --build build -j$(nproc)
+          if [[ "$GITHUB_EVENT_NAME" == 'pull_request' ]]; then
+            cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DBUILD_HOST_LAUNCHERS=OFF
+            cmake --build build --target lite -j$(nproc)
+          else
+            cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+            cmake --build build --target wrapper_lite_exe wrapper_lite_rootless_exe -j$(nproc)
+            cmake --build build -j$(nproc)
+          fi
 
       - name: Build QEMU assets
         run: |
           chmod +x qemu/*.sh
           ./qemu/mkdata.sh
+          if [[ "$GITHUB_EVENT_NAME" == 'pull_request' ]]; then
+            KERNEL_SRC="$(find /boot -maxdepth 1 -name 'vmlinuz-*-generic' | sort -V | tail -1)"
+            test -n "$KERNEL_SRC"
+            export KERNEL_SRC
+          fi
           ./qemu/build.sh
 
       - name: Package native release
+        if: github.event_name != 'pull_request'
         shell: bash
         run: |
           mkdir -p dist-native
@@ -53,6 +78,7 @@ jobs:
           cp LICENSE dist-native/
 
       - name: Upload wrapper-lite native package
+        if: github.event_name != 'pull_request'
         uses: actions/upload-artifact@v7
         with:
           name: wrapper-lite-linux-x86_64
@@ -76,6 +102,7 @@ jobs:
 
   build-wrapper-lite-qemu-android:
     name: Package wrapper-lite-qemu (android-aarch64)
+    if: github.event_name != 'pull_request'
     needs: build-wrapper-lite
     runs-on: ubuntu-22.04
     steps:
@@ -143,6 +170,7 @@ jobs:
 
   build-wrapper-lite-qemu:
     name: Package wrapper-lite-qemu (${{ matrix.name }})
+    if: github.event_name != 'pull_request'
     needs: build-wrapper-lite
     strategy:
       matrix:
@@ -156,9 +184,6 @@ jobs:
           - name: windows-x86_64
             os: windows-2022
             artifact_suffix: windows-x86_64
-          - name: macos-aarch64
-            os: macos-14
-            artifact_suffix: macos-aarch64
 
     runs-on: ${{ matrix.os }}
 
@@ -176,10 +201,6 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y qemu-system-x86 seabios ipxe-qemu
-
-      - name: Install QEMU (macOS)
-        if: runner.os == 'macOS'
-        run: brew install qemu
 
       - name: Install QEMU (Windows)
         if: runner.os == 'Windows'
@@ -208,53 +229,49 @@ jobs:
             cp wrapper-lite-qemu dist/
           fi
 
-      - name: Copy QEMU binary and firmware (Linux/macOS)
-        if: runner.os != 'Windows'
+      - name: Copy QEMU binary and firmware (Linux)
+        if: runner.os == 'Linux'
         shell: bash
         run: |
           set +e  # each bundle sub-step is best-effort; report but never fail
           cp "$(command -v qemu-system-x86_64)" dist/qemu/bin/ 2>/dev/null || true
-          if [[ "${{ runner.os }}" == "macOS" ]]; then
-            cp -R "$(brew --prefix)/share/qemu/"* dist/qemu/bin/ 2>/dev/null || true
-          else
-            # bundle QEMU firmware + SeaBIOS + option ROMs so the launcher's
-            # `-L dist/qemu/bin` is self-contained
-            cp -R /usr/share/qemu/. dist/qemu/bin/ 2>/dev/null || true
-            cp -R /usr/share/seabios/. dist/qemu/bin/ 2>/dev/null || true
-            cp -R /usr/lib/ipxe/qemu/. dist/qemu/bin/ 2>/dev/null || true
-            # Bundle the shared libraries the QEMU binary needs into
-            # dist/qemu/lib. glibc itself is deliberately NOT bundled: the
-            # dynamic loader (ld-linux-x86-64.so.2) always comes from the host
-            # and cannot be replaced through LD_LIBRARY_PATH, so shipping this
-            # runner's libc.so.6/libm.so.6 next to QEMU makes it segfault
-            # before main() on every host whose glibc differs from the
-            # runner's - i.e. on every distro except the one used here.
-            mkdir -p dist/qemu/lib
-            ldd "$(command -v qemu-system-x86_64)" 2>/dev/null | \
-              awk '/=> \// {print $3}' | sort -u | \
-              while read -r so; do
-                [ -f "$so" ] || continue
-                case "${so##*/}" in
-                  libc.so.6|libm.so.6|ld-linux*|libdl.so*|libpthread.so*|librt.so*|libresolv.so*|libnss_*|libutil.so*|libanl.so*|libBrokenLocale.so*|libthread_db.so*)
-                    echo "  not bundling glibc component: ${so##*/}" ;;
-                  *)
-                    cp -n "$so" dist/qemu/lib/ 2>/dev/null || true ;;
-                esac
-              done
-            # Hard guarantee that no glibc slipped into the package next to the
-            # QEMU binary; without this the build only works on this runner.
-            if ls dist/qemu/bin/libc.so.6 dist/qemu/bin/libm.so.6 >/dev/null 2>&1; then
-              echo "::error::glibc was copied into dist/qemu/bin; the package would crash on other distros"
-              exit 1
-            fi
-            # bundle QEMU accel/device modules (QEMU_MODULE_DIR points here).
-            # Resolve the module dir by locating an accel .so in the installed
-            # tree; the dir name differs between x86_64/aarch64 runners and
-            # the modules may live in a different package than the binary.
-            MODDIR="$(find /usr/lib /usr/lib64 -type f -name 'accel-*.so' 2>/dev/null | xargs -r dirname | sort -u | head -1)"
-            if [ -n "$MODDIR" ] && [ -d "$MODDIR" ]; then
-              cp -R "$MODDIR/." dist/qemu/bin/ 2>/dev/null || true
-            fi
+          # bundle QEMU firmware + SeaBIOS + option ROMs so the launcher's
+          # `-L dist/qemu/bin` is self-contained
+          cp -R /usr/share/qemu/. dist/qemu/bin/ 2>/dev/null || true
+          cp -R /usr/share/seabios/. dist/qemu/bin/ 2>/dev/null || true
+          cp -R /usr/lib/ipxe/qemu/. dist/qemu/bin/ 2>/dev/null || true
+          # Bundle the shared libraries the QEMU binary needs into
+          # dist/qemu/lib. glibc itself is deliberately NOT bundled: the
+          # dynamic loader (ld-linux-x86-64.so.2) always comes from the host
+          # and cannot be replaced through LD_LIBRARY_PATH, so shipping this
+          # runner's libc.so.6/libm.so.6 next to QEMU makes it segfault
+          # before main() on every host whose glibc differs from the
+          # runner's - i.e. on every distro except the one used here.
+          mkdir -p dist/qemu/lib
+          ldd "$(command -v qemu-system-x86_64)" 2>/dev/null | \
+            awk '/=> \// {print $3}' | sort -u | \
+            while read -r so; do
+              [ -f "$so" ] || continue
+              case "${so##*/}" in
+                libc.so.6|libm.so.6|ld-linux*|libdl.so*|libpthread.so*|librt.so*|libresolv.so*|libnss_*|libutil.so*|libanl.so*|libBrokenLocale.so*|libthread_db.so*)
+                  echo "  not bundling glibc component: ${so##*/}" ;;
+                *)
+                  cp -n "$so" dist/qemu/lib/ 2>/dev/null || true ;;
+              esac
+            done
+          # Hard guarantee that no glibc slipped into the package next to the
+          # QEMU binary; without this the build only works on this runner.
+          if ls dist/qemu/bin/libc.so.6 dist/qemu/bin/libm.so.6 >/dev/null 2>&1; then
+            echo "::error::glibc was copied into dist/qemu/bin; the package would crash on other distros"
+            exit 1
+          fi
+          # bundle QEMU accel/device modules (QEMU_MODULE_DIR points here).
+          # Resolve the module dir by locating an accel .so in the installed
+          # tree; the dir name differs between x86_64/aarch64 runners and
+          # the modules may live in a different package than the binary.
+          MODDIR="$(find /usr/lib /usr/lib64 -type f -name 'accel-*.so' 2>/dev/null | xargs -r dirname | sort -u | head -1)"
+          if [ -n "$MODDIR" ] && [ -d "$MODDIR" ]; then
+            cp -R "$MODDIR/." dist/qemu/bin/ 2>/dev/null || true
           fi
 
       - name: Copy QEMU binary (Windows)
@@ -289,6 +306,50 @@ jobs:
         with:
           name: wrapper-lite-qemu-${{ matrix.artifact_suffix }}
           path: dist
+
+  build-wrapper-lite-qemu-macos:
+    name: Package and verify wrapper-lite-qemu (macos-aarch64)
+    needs: build-wrapper-lite
+    runs-on: macos-15
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Download QEMU guest assets
+        uses: actions/download-artifact@v8
+        with:
+          name: qemu-assets
+          path: qemu-assets
+
+      - name: Assemble Apple Silicon package
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = arm64
+          mkdir -p dist/qemu
+          c++ -std=c++11 -O2 -mmacosx-version-min=14.0 -o dist/wrapper-lite-qemu wrapper-lite-qemu.cpp
+          cp qemu-assets/vmlinuz-lite-qemu qemu-assets/lite-initramfs.cpio.gz qemu-assets/data.img dist/qemu/
+          cp README.md LICENSE dist/
+          tar -czf wrapper-lite-qemu-macos-aarch64.tar.gz -C dist .
+
+      - name: Install system QEMU
+        run: brew install qemu
+
+      - name: Run launcher regression tests
+        run: python3 -m unittest discover -s tests -p test_qemu_launcher.py
+
+      - name: Boot the extracted package with system QEMU
+        run: |
+          set -euo pipefail
+          package="$(mktemp -d "$RUNNER_TEMP/wrapper macOS smoke.XXXXXX")"
+          trap 'rm -rf "$package"' EXIT
+          tar -xzf wrapper-lite-qemu-macos-aarch64.tar.gz -C "$package"
+          python3 tests/smoke_macos_qemu_package.py "$package" "$(brew --prefix qemu)/bin/qemu-system-x86_64"
+
+      - name: Upload QEMU package
+        uses: actions/upload-artifact@v7
+        with:
+          name: wrapper-lite-qemu-macos-aarch64
+          path: wrapper-lite-qemu-macos-aarch64.tar.gz
 
   # Runs the packaged launcher on a glibc that is *different* from the build
   # runner's. The package is assembled on ubuntu-22.04 (oldest supported
