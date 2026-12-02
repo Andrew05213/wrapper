@@ -6,11 +6,29 @@ set(CMAKE_CXX_STANDARD 11)
 set(ANDROID_NDK_PATH "${CMAKE_CURRENT_SOURCE_DIR}/android-ndk-r23b" CACHE PATH "NDK Path")
 set(TOOLCHAIN "${ANDROID_NDK_PATH}/toolchains/llvm/prebuilt/linux-x86_64")
 
-set(CMAKE_C_COMPILER "${TOOLCHAIN}/bin/x86_64-linux-android22-clang")
-set(CMAKE_CXX_COMPILER "${TOOLCHAIN}/bin/x86_64-linux-android22-clang++")
+set(LITE_ANDROID_ARCH "x86_64" CACHE STRING "Lite Android target (x86_64 or aarch64)")
+set(LITE_ROOTFS "${CMAKE_CURRENT_SOURCE_DIR}/rootfs" CACHE PATH "Android runtime and Lite output directory")
+if(LITE_ANDROID_ARCH STREQUAL "aarch64")
+    if(LITE_ROOTFS STREQUAL "${CMAKE_CURRENT_SOURCE_DIR}/rootfs")
+        message(FATAL_ERROR "Set LITE_ROOTFS to a separate ARM64 runtime prepared by qemu/prepare-arm64-rootfs.sh")
+    endif()
+    # Dobby uses the system processor to select its assembler sources.
+    set(CMAKE_SYSTEM_NAME Linux)
+    set(CMAKE_SYSTEM_PROCESSOR aarch64)
+elseif(NOT LITE_ANDROID_ARCH STREQUAL "x86_64")
+    message(FATAL_ERROR "Unsupported LITE_ANDROID_ARCH")
+endif()
+set(CMAKE_C_COMPILER "${TOOLCHAIN}/bin/${LITE_ANDROID_ARCH}-linux-android22-clang")
+set(CMAKE_CXX_COMPILER "${TOOLCHAIN}/bin/${LITE_ANDROID_ARCH}-linux-android22-clang++")
+if(LITE_ANDROID_ARCH STREQUAL "aarch64")
+    set(CMAKE_ASM_COMPILER "${CMAKE_C_COMPILER}")
+endif()
 set(C_COMPILER "${TOOLCHAIN}/bin/clang")
 
 project(wrapper-lite VERSION 1.0.0 LANGUAGES C CXX)
+if(LITE_ANDROID_ARCH STREQUAL "aarch64")
+    enable_language(ASM)
+endif()
 
 include(FetchContent)
 include(ExternalProject)
@@ -54,14 +72,17 @@ else()
     set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -Wall -Werror -g -O0")
 endif()
 
-set(SYSTEM_LIB_DIR "${CMAKE_SOURCE_DIR}/rootfs/system/lib64")
-find_library(ANDROIDAPPMUSIC_LIB androidappmusic PATHS ${SYSTEM_LIB_DIR})
-find_library(STORESERVICESCORE_LIB storeservicescore PATHS ${SYSTEM_LIB_DIR})
-find_library(MEDIAPLATFORM_LIB mediaplatform PATHS ${SYSTEM_LIB_DIR})
-find_library(CXX_SHARED_LIB c++_shared PATHS ${SYSTEM_LIB_DIR})
-find_library(CURL_SHARED_LIB curl PATHS ${SYSTEM_LIB_DIR})
-find_library(LOG_SHARED_LIB log PATHS ${SYSTEM_LIB_DIR})
-find_library(COREFOUNDATION_LIB CoreFoundation PATHS ${SYSTEM_LIB_DIR})
+set(SYSTEM_LIB_DIR "${LITE_ROOTFS}/system/lib64")
+if(LITE_ANDROID_ARCH STREQUAL "aarch64")
+    set(LITE_LIBRARY_SEARCH NO_DEFAULT_PATH)
+endif()
+find_library(ANDROIDAPPMUSIC_LIB androidappmusic PATHS ${SYSTEM_LIB_DIR} ${LITE_LIBRARY_SEARCH})
+find_library(STORESERVICESCORE_LIB storeservicescore PATHS ${SYSTEM_LIB_DIR} ${LITE_LIBRARY_SEARCH})
+find_library(MEDIAPLATFORM_LIB mediaplatform PATHS ${SYSTEM_LIB_DIR} ${LITE_LIBRARY_SEARCH})
+find_library(CXX_SHARED_LIB c++_shared PATHS ${SYSTEM_LIB_DIR} ${LITE_LIBRARY_SEARCH})
+find_library(CURL_SHARED_LIB curl PATHS ${SYSTEM_LIB_DIR} ${LITE_LIBRARY_SEARCH})
+find_library(LOG_SHARED_LIB log PATHS ${SYSTEM_LIB_DIR} ${LITE_LIBRARY_SEARCH})
+find_library(COREFOUNDATION_LIB CoreFoundation PATHS ${SYSTEM_LIB_DIR} ${LITE_LIBRARY_SEARCH})
 
 # ---- wrapper-lite: single-port HTTP service ----
 set(LITE_SOURCE
@@ -77,6 +98,9 @@ set(LITE_SOURCE
 )
 
 add_executable(lite ${LITE_SOURCE})
+if(LITE_ANDROID_ARCH STREQUAL "aarch64")
+    target_sources(lite PRIVATE lite/arm64_sret.S)
+endif()
 
 target_include_directories(lite PRIVATE
     ${cjson_SOURCE_DIR}
@@ -99,7 +123,7 @@ target_link_libraries(lite PRIVATE
 )
 
 set_target_properties(lite PROPERTIES
-    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_SOURCE_DIR}/rootfs/system/bin"
+    RUNTIME_OUTPUT_DIRECTORY "${LITE_ROOTFS}/system/bin"
 )
 
 target_compile_options(lite PRIVATE -Wno-unused-variable)
@@ -107,7 +131,9 @@ target_compile_options(lite PRIVATE -Wno-unused-variable)
 if(CMAKE_BUILD_TYPE STREQUAL "Release")
     target_compile_definitions(lite PRIVATE LITE_RELEASE)
 endif()
-target_link_options(lite PRIVATE -Wl,--unresolved-symbols=ignore-in-object-files)
+if(LITE_ANDROID_ARCH STREQUAL "x86_64")
+    target_link_options(lite PRIVATE -Wl,--unresolved-symbols=ignore-in-object-files)
+endif()
 
 # Host launchers are kept for native chroot/namespace use, but QEMU (run.sh)
 # is the default startup path.  Build them only when explicitly requested.

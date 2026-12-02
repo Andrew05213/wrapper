@@ -35,6 +35,7 @@ static std::string g_smp = "2";
 static std::string g_tbSize = "64";
 static std::string g_forcedAccel;
 static std::string g_qemuBin;
+static bool g_arm64Guest = false;
 
 static std::string getEnv(const char* name, const std::string& def) {
     const char* v = std::getenv(name);
@@ -74,11 +75,11 @@ static std::string executableDir() {
 }
 
 static std::string qemuName() {
+    std::string name = g_arm64Guest ? "qemu-system-aarch64" : "qemu-system-x86_64";
 #ifdef _WIN32
-    return "qemu-system-x86_64.exe";
-#else
-    return "qemu-system-x86_64";
+    name += ".exe";
 #endif
+    return name;
 }
 
 static bool qemuExecutable(const std::string& path) {
@@ -128,7 +129,7 @@ static bool sameFile(const std::string& a, const std::string& b) {
 #endif
 
 static bool isBundledQemu(const std::string& qemuBin, const std::string& dir) {
-    if (qemuBin.empty() || dir.empty()) return false;
+    if (g_arm64Guest || qemuBin.empty() || dir.empty()) return false;
     std::string bundled = dir + "/bin/" + qemuName();
 #ifdef _WIN32
     return qemuBin == bundled;
@@ -158,9 +159,11 @@ static std::string locateQemu(const std::string& dir) {
     const std::string homebrew = "/usr/local/bin/" + q;
 #endif
     if (qemuExecutable(homebrew)) return homebrew;
+    if (g_arm64Guest) return "";
     const std::string bundled = dir + "/bin/" + q;
     return !dir.empty() && qemuExecutable(bundled) ? bundled : "";
 #else
+    if (g_arm64Guest) return findOnPath(q, out) ? out : "";
     if (bundledQemuUsable(dir)) return dir + "/bin/" + q;
     if (findOnPath(q, out)) return out;
     if (!dir.empty()) {
@@ -180,6 +183,17 @@ static bool canUseKvm() {
 }
 
 static std::string autoAccel() {
+    if (g_arm64Guest) {
+#if defined(__aarch64__) || defined(__arm64__)
+#ifdef __APPLE__
+        return "hvf";
+#else
+        return canUseKvm() ? "kvm" : "tcg";
+#endif
+#else
+        return "tcg";
+#endif
+    }
 #ifdef __APPLE__
     /* HVF on Apple Silicon cannot accelerate x86_64 guests; use TCG. */
     return "tcg";
@@ -326,7 +340,11 @@ static std::vector<std::string> buildQemuArgs(const std::string& qemuBin,
     } else {
         args.push_back(accel);
     }
-    if (accel == "kvm") {
+    if (g_arm64Guest) {
+        args.push_back("-machine");
+        args.push_back("virt");
+    }
+    if (accel == "kvm" || (g_arm64Guest && accel == "hvf")) {
         args.push_back("-cpu");
         args.push_back("host");
     } else if (accel == "whpx") {
@@ -344,7 +362,8 @@ static std::vector<std::string> buildQemuArgs(const std::string& qemuBin,
     args.push_back(dir + "/vmlinuz-lite-qemu");
     args.push_back("-initrd");
     args.push_back(dir + "/lite-initramfs.cpio.gz");
-    std::string appendStr = "console=ttyS0 quiet net.ifnames=0 biosdevname=0";
+    std::string appendStr = g_arm64Guest ? "console=ttyAMA0 quiet net.ifnames=0"
+                                        : "console=ttyS0 quiet net.ifnames=0 biosdevname=0";
     {
         std::ifstream af(argsFile, std::ios::binary);
         std::ostringstream oss;
@@ -361,10 +380,25 @@ static std::vector<std::string> buildQemuArgs(const std::string& qemuBin,
     args.push_back("-serial");
     args.push_back("stdio");
     args.push_back("-no-reboot");
-    args.push_back("-nic");
-    args.push_back("user,model=e1000,hostfwd=tcp:" + g_host + ":" + g_hostPort + "-:" + g_guestPort);
+    const std::string forward = ",hostfwd=tcp:" + g_host + ":" + g_hostPort + "-:" + g_guestPort;
+    if (g_arm64Guest) {
+        args.push_back("-netdev");
+        args.push_back("user,id=lite-net" + forward);
+        args.push_back("-device");
+        args.push_back("virtio-net-device,netdev=lite-net");
+    } else {
+        args.push_back("-nic");
+        args.push_back("user,model=e1000" + forward);
+    }
     args.push_back("-drive");
-    args.push_back("file=" + dir + "/data.img,format=raw,if=virtio");
+    std::string drive = "file=" + dir + "/data.img,format=raw";
+    if (g_arm64Guest) {
+        args.push_back(drive + ",if=none,id=lite-data");
+        args.push_back("-device");
+        args.push_back("virtio-blk-device,drive=lite-data");
+    } else {
+        args.push_back(drive + ",if=virtio");
+    }
     std::ifstream af(argsFile);
     if (af.peek() != std::ifstream::traits_type::eof()) {
         args.push_back("-fw_cfg");
@@ -394,12 +428,14 @@ int main(int argc, char** argv) {
     g_forcedAccel = getEnv("LITE_QEMU_ACCEL", "");
     g_qemuBin = getEnv("QEMU_BIN", "");
 
+    std::string guestArch = "x86_64";
     std::vector<std::string> liteArgs;
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
         bool wantsValue = (a == "--host" || a == "--host-port" || a == "--guest-port" ||
                            a == "--guest-host" || a == "--memory" || a == "--smp" ||
-                           a == "--accel" || a == "--qemu-bin" || a == "--tb-size");
+                           a == "--accel" || a == "--qemu-bin" || a == "--tb-size" ||
+                           a == "--guest-arch");
         if (wantsValue && i + 1 == argc) {
             std::fprintf(stderr, "[run] %s requires a value\n", a.c_str());
             return 1;
@@ -415,9 +451,20 @@ int main(int argc, char** argv) {
             else if (a == "--tb-size") g_tbSize = v;
             else if (a == "--accel") g_forcedAccel = v;
             else if (a == "--qemu-bin") g_qemuBin = v;
+            else if (a == "--guest-arch") guestArch = v;
         } else {
             liteArgs.push_back(a);
         }
+    }
+    if (guestArch != "x86_64" && guestArch != "aarch64" && guestArch != "arm64") {
+        std::fprintf(stderr, "[run] --guest-arch must be x86_64, aarch64, or arm64\n");
+        return 1;
+    }
+    g_arm64Guest = guestArch != "x86_64";
+    std::string accel = g_forcedAccel.empty() ? autoAccel() : g_forcedAccel;
+    if (g_arm64Guest && accel != "hvf" && accel != "kvm" && accel != "tcg") {
+        std::fprintf(stderr, "[run] the ARM64 guest supports --accel hvf, kvm, or tcg\n");
+        return 1;
     }
 
     // Host environment is not inherited by the guest. Forward configuration
@@ -444,12 +491,27 @@ int main(int argc, char** argv) {
 
     std::string dir = executableDir();
     if (dir.empty()) dir = ".";
-    std::string assetDir = dir + "/qemu";
+    std::string assetDir = dir + (g_arm64Guest ? "/qemu-arm64" : "/qemu");
+    if (g_arm64Guest) {
+        for (const char* file : {"vmlinuz-lite-qemu", "lite-initramfs.cpio.gz", "data.img"}) {
+            const std::string path = assetDir + "/" + file;
+            if (!fileExists(path)) {
+                std::fprintf(stderr, "[run] missing ARM64 guest asset: %s\n", path.c_str());
+                return 1;
+            }
+        }
+    }
 
     std::string qemuBin = locateQemu(assetDir);
     if (qemuBin.empty()) {
-        std::fprintf(stderr, "[run] qemu-system-x86_64 not found. Install with 'brew install qemu' "
-                             "or pass --qemu-bin /path/to/qemu-system-x86_64.\n");
+        const auto name = qemuName();
+        std::fprintf(stderr, "[run] %s not found. "
+#ifdef __APPLE__
+                             "Install with 'brew install qemu' "
+#else
+                             "Install system QEMU with the required guest target "
+#endif
+                             "or pass --qemu-bin /path/to/%s.\n", name.c_str(), name.c_str());
         return 1;
     }
 
@@ -484,7 +546,6 @@ int main(int argc, char** argv) {
         writeArgsFile(argsFile, guestArgs);
     }
 
-    std::string accel = g_forcedAccel.empty() ? autoAccel() : g_forcedAccel;
     bool forced = !g_forcedAccel.empty();
 
     std::fprintf(stderr, "[run] starting wrapper-lite guest (host %s, port %s -> %s, mem %sMB)\n",
@@ -496,7 +557,11 @@ int main(int argc, char** argv) {
        starting up. Neither has anything to do with acceleration, so retrying
        on TCG would only repeat the same failure and double the log noise. */
     const bool startupFailure = (rc == 127 || rc == 139);
-    if (rc != 0 && !forced && accel != "tcg" && !startupFailure) {
+    if (rc != 0 && g_arm64Guest && accel != "tcg" && !startupFailure) {
+        std::fprintf(stderr, "[run] ARM64 QEMU exited with status %d under %s. "
+                             "If hardware acceleration is unavailable, retry with --accel tcg.\n",
+                             rc, accel.c_str());
+    } else if (rc != 0 && !g_arm64Guest && !forced && accel != "tcg" && !startupFailure) {
         std::fprintf(stderr, "[run] %s acceleration unavailable, falling back to tcg\n", accel.c_str());
         rc = runQemu(qemuBin, "tcg", assetDir, argsFile);
     }

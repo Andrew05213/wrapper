@@ -93,6 +93,7 @@ wrapper
 wrapper-rootless
 rootfs/system/bin/linker64
 build/
+build-arm64/
 android-ndk-r23b/
 
 # Enviroment Variables
@@ -109,6 +110,7 @@ qemu/data.img
 qemu/lite-initramfs.cpio.gz
 qemu/vmlinuz-lite-qemu
 qemu/bin/
+qemu-arm64/
 
 # Local account / generated host files
 account.txt

@@ -20,11 +20,12 @@ import os
 import sys
 
 arguments = sys.argv[1:]
-if arguments.count("-nic") != 1 or any(flag in arguments for flag in ("-net", "-netdev", "-L")):
+network = os.environ["WRAPPER_TEST_NET_OPTION"]
+if sum(arguments.count(flag) for flag in ("-nic", "-net", "-netdev")) != 1 or "-L" in arguments:
     sys.exit("expected one user NIC and system firmware")
-if arguments.count("-accel") != 1 or arguments[arguments.index("-accel") + 1] != "tcg,tb-size=64":
-    sys.exit("expected the default TCG configuration")
-index = arguments.index("-nic") + 1
+if arguments.count("-accel") != 1 or arguments[arguments.index("-accel") + 1] != os.environ["WRAPPER_TEST_ACCEL"]:
+    sys.exit("unexpected accelerator configuration")
+index = arguments.index(network) + 1
 if arguments[index] != os.environ["WRAPPER_TEST_NIC"]:
     sys.exit("expected one loopback TCP forwarding rule")
 arguments[index] += ",restrict=on"
@@ -48,7 +49,7 @@ def stop(process):
         process.wait(timeout=5)
 
 
-def check_status(process, port, timeout):
+def check_status(process, port, timeout, offline_status):
     until = time.monotonic() + timeout
     while time.monotonic() < until:
         if process.poll() is not None:
@@ -64,13 +65,19 @@ def check_status(process, port, timeout):
         status = json.loads(payload)
         if response.status != 200 or status.get("code") != 0 or status.get("data", {}).get("regions") != []:
             raise RuntimeError("unexpected /status response from the empty guest")
+        if offline_status:
+            with contextlib.closing(http.client.HTTPConnection("127.0.0.1", port, timeout=2)) as connection:
+                connection.request("GET", "/m3u8?adamId=1")
+                if connection.getresponse().status != 404:
+                    raise RuntimeError("offline status mode exposed a media route")
         return
     raise RuntimeError("the guest did not answer /status before the timeout")
 
 
-def smoke(package, qemu, timeout):
+def smoke(package, qemu, timeout, arch, accel):
     launcher = package / "wrapper-lite-qemu"
-    guest = package / "qemu"
+    arm64 = arch == "aarch64"
+    guest = package / ("qemu-arm64" if arm64 else "qemu")
     if {path.name for path in guest.iterdir()} != {
         "vmlinuz-lite-qemu", "lite-initramfs.cpio.gz", "data.img"
     }:
@@ -82,7 +89,7 @@ def smoke(package, qemu, timeout):
         listener.bind(("127.0.0.1", 0))
         port = listener.getsockname()[1]
     with tempfile.TemporaryDirectory(prefix="wrapper-qemu-smoke-") as temporary:
-        shim = Path(temporary) / "qemu-system-x86_64"
+        shim = Path(temporary) / f"qemu-system-{arch}"
         shim.write_text(SHIM, encoding="utf-8")
         shim.chmod(0o700)
         environment = os.environ.copy()
@@ -90,22 +97,27 @@ def smoke(package, qemu, timeout):
             environment.pop(key, None)
         environment["PATH"] = f"{temporary}{os.pathsep}{environment['PATH']}"
         environment["WRAPPER_TEST_QEMU"] = str(qemu)
-        environment["WRAPPER_TEST_NIC"] = f"user,model=e1000,hostfwd=tcp:127.0.0.1:{port}-:12340"
+        environment["WRAPPER_TEST_NET_OPTION"] = "-netdev" if arm64 else "-nic"
+        nic = "id=lite-net" if arm64 else "model=e1000"
+        environment["WRAPPER_TEST_NIC"] = f"user,{nic},hostfwd=tcp:127.0.0.1:{port}-:12340"
+        environment["WRAPPER_TEST_ACCEL"] = "tcg,tb-size=64" if accel == "tcg" else accel
+        args = [str(launcher), "--host", "127.0.0.1", "--host-port", str(port),
+                "--guest-port", "12340", "--guest-host", "0.0.0.0", "--dns", "127.0.0.1"]
+        if arm64:
+            args += ["--guest-arch", arch, "--accel", accel, "--offline-status"]
         log_path = Path(temporary) / "guest.log"
         with log_path.open("w", encoding="utf-8") as log:
             process = subprocess.Popen(
-                [str(launcher), "--host", "127.0.0.1", "--host-port", str(port),
-                 "--guest-port", "12340", "--guest-host", "0.0.0.0", "--dns", "127.0.0.1"],
-                env=environment, stdout=log, stderr=subprocess.STDOUT, start_new_session=True,
+                args, env=environment, stdout=log, stderr=subprocess.STDOUT, start_new_session=True,
             )
             try:
-                check_status(process, port, timeout)
+                check_status(process, port, timeout, arm64)
             except Exception:
                 print(log_path.read_text(encoding="utf-8", errors="replace")[-8192:], flush=True)
                 raise
             finally:
                 stop(process)
-    print("The extracted package booted through system QEMU and answered /status.")
+    print(f"The {arch} guest booted with {accel} through system QEMU and answered /status.")
 
 
 if __name__ == "__main__":
@@ -113,5 +125,10 @@ if __name__ == "__main__":
     parser.add_argument("package", type=Path)
     parser.add_argument("qemu", type=Path)
     parser.add_argument("--timeout", type=int, default=240)
+    parser.add_argument("--guest-arch", choices=["x86_64", "aarch64"], default="x86_64")
+    parser.add_argument("--accel", choices=["tcg", "hvf"], default="tcg")
     args = parser.parse_args()
-    smoke(args.package.resolve(strict=True), args.qemu.resolve(strict=True), args.timeout)
+    if args.guest_arch == "x86_64" and args.accel != "tcg":
+        parser.error("the x86_64 package smoke uses the default TCG mode")
+    smoke(args.package.resolve(strict=True), args.qemu.resolve(strict=True), args.timeout,
+          args.guest_arch, args.accel)
