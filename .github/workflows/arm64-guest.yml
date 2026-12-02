@@ -1,0 +1,100 @@
+name: arm64-guest
+
+on:
+  pull_request:
+    branches: [mac]
+  push:
+    branches: [mac]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  guest:
+    name: Boot ARM64 Lite offline (Linux TCG)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install build and guest tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential cmake cpio e2fsprogs kmod qemu-system-arm unzip zstd
+
+      - name: Download pinned guest inputs
+        run: |
+          set -euo pipefail
+          mkdir -p build-arm64/inputs
+          cd build-arm64/inputs
+          curl --fail --location --retry 3 -o ndk.zip https://dl.google.com/android/repository/android-ndk-r23b-linux.zip
+          curl --fail --location --retry 3 -o kernel.deb 'https://deb.debian.org/debian-security/pool/updates/main/l/linux-signed-arm64/linux-image-6.12.118+deb13-arm64_6.12.118-1_arm64.deb'
+          curl --fail --location --retry 3 -o busybox.deb 'https://deb.debian.org/debian/pool/main/b/busybox/busybox-static_1.37.0-6+b9_arm64.deb'
+          curl --fail --location --retry 3 -o Wrapper.arm64.latest.zip 'https://github.com/SyngUp/wrapper/releases/download/wrapper.arm64.latest/Wrapper.arm64.latest.zip'
+          sha256sum --check --strict <<'SHA256'
+          c6e97f9c8cfe5b7be0a9e6c15af8e7a179475b7ded23e2d1c1fa0945d6fb4382  ndk.zip
+          e4326441e404a21af104a07bf207090737c1a276a30c67413c3548b764e4c050  kernel.deb
+          c833be48abfa16bc19c4966ec93e289ff1ce5d2f1476cad3a57bd105378cd15c  busybox.deb
+          SHA256
+          unzip -q ndk.zip
+          dpkg-deb -x kernel.deb kernel
+          dpkg-deb -x busybox.deb busybox
+
+      - name: Build ARM64 Android Lite and guest
+        run: |
+          set -euo pipefail
+          inputs="$PWD/build-arm64/inputs"
+          bash qemu/prepare-arm64-rootfs.sh "$inputs/Wrapper.arm64.latest.zip" build-arm64/rootfs
+          cmake -S . -B build-arm64/lite -DCMAKE_BUILD_TYPE=Release -DBUILD_HOST_LAUNCHERS=OFF \
+            -DLITE_ANDROID_ARCH=aarch64 -DLITE_ROOTFS="$PWD/build-arm64/rootfs" \
+            -DANDROID_NDK_PATH="$inputs/android-ndk-r23b"
+          cmake --build build-arm64/lite --target lite -j2
+          bash qemu/build-arm64.sh --rootfs build-arm64/rootfs --output build-arm64/qemu-arm64 \
+            --kernel "$inputs/kernel/boot/vmlinuz-6.12.118+deb13-arm64" \
+            --modules "$inputs/kernel/usr/lib/modules/6.12.118+deb13-arm64" \
+            --busybox "$inputs/busybox/usr/bin/busybox"
+          c++ -std=c++11 -O2 -o build-arm64/wrapper-lite-qemu wrapper-lite-qemu.cpp
+
+      - name: Probe ARM64 Lite with guest egress disabled
+        run: |
+          python3 tests/smoke_macos_qemu_package.py build-arm64 "$(command -v qemu-system-aarch64)" \
+            --guest-arch aarch64 --accel tcg
+
+      - name: Verify AArch64 indirect return ABI without the SDK
+        run: |
+          set -euo pipefail
+          inputs="$PWD/build-arm64/inputs"
+          toolchain="$inputs/android-ndk-r23b/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          fixture="$(mktemp -d)"
+          trap 'rm -rf "$fixture"' EXIT
+          mkdir -p "$fixture/root/bin"
+          cp "$inputs/busybox/usr/bin/busybox" "$fixture/root/bin/"
+          "$toolchain/aarch64-linux-android22-clang++" -std=c++11 -O2 -nostdlib -static \
+            -fno-stack-protector -fno-exceptions -fno-rtti -ffunction-sections -fdata-sections \
+            -Wl,--gc-sections tests/arm64_sret_abi.cpp lite/arm64_sret.S -o "$fixture/root/sret-test"
+          cat > "$fixture/root/init" <<'INIT'
+          #!/bin/busybox sh
+          /sret-test
+          echo "SRET_EXIT=$?"
+          /bin/busybox poweroff -f
+          INIT
+          chmod +x "$fixture/root/init"
+          (cd "$fixture/root" && find . -print0 | cpio --null -o -H newc --quiet | gzip -n) > "$fixture/abi.cpio.gz"
+          timeout 90s qemu-system-aarch64 -machine virt -cpu max -accel tcg -m 256 \
+            -kernel build-arm64/qemu-arm64/vmlinuz-lite-qemu -initrd "$fixture/abi.cpio.gz" \
+            -append 'console=ttyAMA0 quiet panic=-1' -display none -serial stdio -nic none -no-reboot |
+            tr -d '\r' | tee "$fixture/abi.log"
+          grep -qx ARM64_SRET_ABI_PASSED "$fixture/abi.log"
+          grep -qx SRET_EXIT=0 "$fixture/abi.log"
+
+  launcher:
+    name: Build and test the Apple Silicon launcher
+    runs-on: macos-15
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - run: |
+          test "$(uname -m)" = arm64
+          c++ -std=c++11 -O2 -mmacosx-version-min=14.0 -o /tmp/wrapper-lite-qemu wrapper-lite-qemu.cpp
+          python3 -B -m unittest discover -s tests -p test_qemu_launcher.py -v

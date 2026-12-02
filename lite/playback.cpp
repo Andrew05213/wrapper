@@ -174,6 +174,7 @@ static char* get_content_key_impl(const std::string& adamId, const std::string& 
     return strdup(data);
 }
 
+#if defined(__x86_64__)
 static volatile int g_cap_armed = 0;
 static volatile int g_cap_done = 0;
 static int g_r1_hooked = 0;
@@ -323,6 +324,7 @@ static int capture_content_template(const std::string& adam, const std::string& 
     *r9 = g_cap_r9; *rbp = g_cap_rbp;
     return 0;
 }
+#endif
 
 std::string get_m3u8(const std::string& adamId) {
     unsigned long adamID = strtoul(adamId.c_str(), nullptr, 10);
@@ -358,12 +360,16 @@ std::string get_key(const std::string& adamId, const std::string& uri,
                     uint8_t* ctx, uint8_t* state,
                     uint64_t* rcx, uint64_t* rax, uint64_t* rdx,
                     uint64_t* r9, uint64_t* rbp) {
+#if !defined(__x86_64__)
+    if (ctx && state) return "";
+#endif
     PlaybackLock lock;
     persistent_key persistK;
     char* ck = get_content_key_impl(adamId, uri, &persistK.p);
     if (!ck) return "";
     std::string result(ck);
     free(ck);
+#if defined(__x86_64__)
     if (ctx && state) {
         /* Reusing the persistent key saves a second license round trip, about
            half of each /key. The retry after a refresh fetches a fresh one. */
@@ -374,6 +380,7 @@ std::string get_key(const std::string& adamId, const std::string& uri,
             }
         }
     }
+#endif
     return result;
 }
 

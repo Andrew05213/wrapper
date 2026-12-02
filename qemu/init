@@ -7,6 +7,18 @@
 /bin/busybox mount -t devpts devpts /dev/pts 2>/dev/null || true
 /bin/busybox hostname wrapper-lite
 
+# The ARM64 build stages matching Linux modules in dependency order.
+arm64_modules=/wrapper-arm64-modules/load-order
+if [ -f "$arm64_modules" ]; then
+    while IFS= read -r module; do
+        if ! /bin/busybox insmod "$module"; then
+            echo "[init] failed to load required module $module" >&2
+            /bin/busybox poweroff -f
+            exit 1
+        fi
+    done < "$arm64_modules"
+fi
+
 # NIC
 /bin/busybox insmod /e1000.ko 2>/dev/null || true
 /bin/busybox ip link set lo up
@@ -37,7 +49,13 @@ for _ in 1 2 3 4 5 6 7 8 9 10; do
     [ -e /dev/vda ] && break
     sleep 1
 done
-/bin/busybox mount -t ext4 /dev/vda /data 2>/dev/null || echo "[init] data disk mount failed"
+if ! /bin/busybox mount -t ext4 /dev/vda /data 2>/dev/null; then
+    echo "[init] data disk mount failed"
+    if [ -f "$arm64_modules" ]; then
+        /bin/busybox poweroff -f
+        exit 1
+    fi
+fi
 
 # Host-provided lite args, one argument per line.
 /bin/busybox rm -f /data/.lite-qemu-args

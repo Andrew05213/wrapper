@@ -71,6 +71,9 @@ x86_64 and uses TCG software emulation on Apple Silicon. If QEMU is installed
 outside the standard Homebrew prefix and is absent from `PATH`, pass
 `--qemu-bin /path/to/qemu-system-x86_64`.
 
+The experimental ARM64 guest has a separate build and can select HVF on Apple
+Silicon. [Build and offline validation instructions](docs/macos-arm64-guest.md)
+
 ### Build or run the launcher from source
 
 ```bash
@@ -190,6 +193,7 @@ Pass `--device-info <string>` to override the entire string explicitly.
 | `--smp <N>` | `2` | guest CPU count |
 | `--accel <accel>` | auto | force acceleration (`kvm`, `hvf`, `whpx`, `tcg`) |
 | `--qemu-bin <path>` | auto | QEMU binary path |
+| `--guest-arch <arch>` | `x86_64` | `aarch64` (alias `arm64`) uses `qemu-arm64/` and `qemu-system-aarch64` |
 
 Environment variables (fallbacks; command-line flags take precedence):
 
