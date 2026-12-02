@@ -67,10 +67,11 @@ Linux job verifies the actual guest with AArch64 TCG. [Hosted runner limitations
 ## Validation scope
 
 The ARM64 C++ bridge maps explicit output pointers to the AArch64 indirect
-result register. The offline fixture verifies both register-only and stacked
-arguments without the SDK. ARM64 Lite uses the current Wrapper sources and
-the pinned ARM64 runtime. SDK initialization and `/status` run in the
-restricted guest. Live sign-in, playback and downloads require separate
+result register. One fixture verifies register-only and stacked arguments.
+The real Android runtime also passes 10,000 ownership cycles in a guest
+without a NIC. ARM64 Lite uses the current Wrapper sources and the pinned
+ARM64 runtime. SDK initialization and `/status` run in the restricted guest.
+Live sign-in, playback and downloads require separate
 validation. ARM64 returns HTTP 501 for the legacy `/key` template operation
 because the current capture hook requires x86_64 registers and code offsets.
 

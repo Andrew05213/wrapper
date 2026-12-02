@@ -61,32 +61,45 @@ jobs:
           python3 tests/smoke_macos_qemu_package.py build-arm64 "$(command -v qemu-system-aarch64)" \
             --guest-arch aarch64 --accel tcg
 
-      - name: Verify AArch64 indirect return ABI without the SDK
+      - name: Verify ARM64 indirect returns and SDK ownership without a NIC
         run: |
           set -euo pipefail
           inputs="$PWD/build-arm64/inputs"
           toolchain="$inputs/android-ndk-r23b/toolchains/llvm/prebuilt/linux-x86_64/bin"
           fixture="$(mktemp -d)"
           trap 'rm -rf "$fixture"' EXIT
-          mkdir -p "$fixture/root/bin"
+          cp -a build-arm64/rootfs "$fixture/root"
+          mkdir -p "$fixture/root/bin" "$fixture/root/proc" "$fixture/root/sys" "$fixture/root/dev"
           cp "$inputs/busybox/usr/bin/busybox" "$fixture/root/bin/"
           "$toolchain/aarch64-linux-android22-clang++" -std=c++11 -O2 -nostdlib -static \
             -fno-stack-protector -fno-exceptions -fno-rtti -ffunction-sections -fdata-sections \
             -Wl,--gc-sections tests/arm64_sret_abi.cpp lite/arm64_sret.S -o "$fixture/root/sret-test"
+          "$toolchain/aarch64-linux-android22-clang++" -std=c++11 -O1 \
+            -ffunction-sections -fdata-sections -I. -Ibuild-arm64/lite/_deps/cjson-src \
+            tests/library_abi.cpp lite/arm64_sret.S -Wl,--gc-sections -Lbuild-arm64/rootfs/system/lib64 \
+            -landroidappmusic -lstoreservicescore -lmediaplatform -lc++_shared -llog -lcurl -ldl \
+            -o "$fixture/root/system/bin/library-abi"
           cat > "$fixture/root/init" <<'INIT'
           #!/bin/busybox sh
+          /bin/busybox mount -t proc proc /proc
+          /bin/busybox mount -t sysfs sysfs /sys
+          /bin/busybox mount -t devtmpfs devtmpfs /dev
           /sret-test
           echo "SRET_EXIT=$?"
+          /system/bin/library-abi
+          echo "LIBRARY_ABI_EXIT=$?"
           /bin/busybox poweroff -f
           INIT
           chmod +x "$fixture/root/init"
           (cd "$fixture/root" && find . -print0 | cpio --null -o -H newc --quiet | gzip -n) > "$fixture/abi.cpio.gz"
-          timeout 90s qemu-system-aarch64 -machine virt -cpu max -accel tcg -m 256 \
+          timeout 90s qemu-system-aarch64 -machine virt -cpu max -accel tcg -m 512 \
             -kernel build-arm64/qemu-arm64/vmlinuz-lite-qemu -initrd "$fixture/abi.cpio.gz" \
             -append 'console=ttyAMA0 quiet panic=-1' -display none -serial stdio -nic none -no-reboot |
             tr -d '\r' | tee "$fixture/abi.log"
           grep -qx ARM64_SRET_ABI_PASSED "$fixture/abi.log"
           grep -qx SRET_EXIT=0 "$fixture/abi.log"
+          grep -qx '10000 Android ABI ownership cycles passed' "$fixture/abi.log"
+          grep -qx LIBRARY_ABI_EXIT=0 "$fixture/abi.log"
 
   launcher:
     name: Build and test the Apple Silicon launcher
