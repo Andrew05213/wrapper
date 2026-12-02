@@ -56,7 +56,7 @@ the launcher and guest files and uses QEMU installed on the Mac.
 
 Download the `wrapper-lite-qemu-macos-aarch64` workflow artifact and unzip it.
 Extract the inner archive into a writable folder and keep its `qemu/` directory
-alongside the launcher.
+alongside the launcher. The launcher targets macOS 14 and later.
 
 ```bash
 brew install qemu

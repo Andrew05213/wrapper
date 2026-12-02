@@ -22,6 +22,8 @@ import sys
 arguments = sys.argv[1:]
 if arguments.count("-nic") != 1 or any(flag in arguments for flag in ("-net", "-netdev", "-L")):
     sys.exit("expected one user NIC and system firmware")
+if arguments.count("-accel") != 1 or arguments[arguments.index("-accel") + 1] != "tcg,tb-size=64":
+    sys.exit("expected the default TCG configuration")
 index = arguments.index("-nic") + 1
 if arguments[index] != os.environ["WRAPPER_TEST_NIC"]:
     sys.exit("expected one loopback TCP forwarding rule")
@@ -37,6 +39,10 @@ def stop(process):
     try:
         process.wait(timeout=10)
     except subprocess.TimeoutExpired:
+        pass
+    finally:
+        # The launcher can exit before its QEMU child. Stop the rest of the
+        # group before deleting the scratch package and its guest disk.
         with contextlib.suppress(ProcessLookupError):
             os.killpg(process.pid, signal.SIGKILL)
         process.wait(timeout=5)
@@ -80,7 +86,7 @@ def smoke(package, qemu, timeout):
         shim.write_text(SHIM, encoding="utf-8")
         shim.chmod(0o700)
         environment = os.environ.copy()
-        for key in ("QEMU_BIN", "LITE_QEMU_ACCEL", "LITE_DNS", "LITE_CA_BUNDLE"):
+        for key in ("QEMU_BIN", "LITE_QEMU_ACCEL", "LITE_QEMU_TB_SIZE", "LITE_DNS", "LITE_CA_BUNDLE"):
             environment.pop(key, None)
         environment["PATH"] = f"{temporary}{os.pathsep}{environment['PATH']}"
         environment["WRAPPER_TEST_QEMU"] = str(qemu)
