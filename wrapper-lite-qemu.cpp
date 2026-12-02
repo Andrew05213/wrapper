@@ -58,7 +58,8 @@ static std::string executableDir() {
     char buf[4096];
     uint32_t size = sizeof(buf);
     if (_NSGetExecutablePath(buf, &size) != 0) return "";
-    std::string path(buf);
+    char resolved[PATH_MAX];
+    std::string path(realpath(buf, resolved) ? resolved : buf);
     size_t pos = path.find_last_of('/');
     return pos == std::string::npos ? "" : path.substr(0, pos);
 #else
@@ -80,6 +81,16 @@ static std::string qemuName() {
 #endif
 }
 
+static bool qemuExecutable(const std::string& path) {
+#ifdef _WIN32
+    return fileExists(path);
+#else
+    struct stat st;
+    return stat(path.c_str(), &st) == 0 && S_ISREG(st.st_mode) &&
+           access(path.c_str(), X_OK) == 0;
+#endif
+}
+
 static bool findOnPath(const std::string& name, std::string& out) {
     const char* pathEnv = std::getenv("PATH");
     if (!pathEnv) return false;
@@ -96,7 +107,7 @@ static bool findOnPath(const std::string& name, std::string& out) {
         std::string dir = path.substr(start, end - start);
         if (!dir.empty()) {
             std::string candidate = dir + "/" + name;
-            if (fileExists(candidate)) { out = candidate; return true; }
+            if (qemuExecutable(candidate)) { out = candidate; return true; }
         }
         start = end + 1;
     }
@@ -136,14 +147,28 @@ static bool bundledQemuUsable(const std::string& dir) {
 static std::string locateQemu(const std::string& dir) {
     if (!g_qemuBin.empty()) return g_qemuBin;
     std::string q = qemuName();
-    if (bundledQemuUsable(dir)) return dir + "/bin/" + q;
     std::string out;
+#ifdef __APPLE__
+    // Older Mac archives copied a Homebrew executable without its dylibs.
+    // Prefer the installed QEMU so its firmware and dylibs stay together.
+    if (findOnPath(q, out)) return out;
+#if defined(__aarch64__) || defined(__arm64__)
+    const std::string homebrew = "/opt/homebrew/bin/" + q;
+#else
+    const std::string homebrew = "/usr/local/bin/" + q;
+#endif
+    if (qemuExecutable(homebrew)) return homebrew;
+    const std::string bundled = dir + "/bin/" + q;
+    return !dir.empty() && qemuExecutable(bundled) ? bundled : "";
+#else
+    if (bundledQemuUsable(dir)) return dir + "/bin/" + q;
     if (findOnPath(q, out)) return out;
     if (!dir.empty()) {
         std::string candidate = dir + "/bin/" + q;
         if (fileExists(candidate)) return candidate;
     }
     return qemuName();
+#endif
 }
 
 static bool canUseKvm() {
@@ -422,6 +447,11 @@ int main(int argc, char** argv) {
     std::string assetDir = dir + "/qemu";
 
     std::string qemuBin = locateQemu(assetDir);
+    if (qemuBin.empty()) {
+        std::fprintf(stderr, "[run] qemu-system-x86_64 not found. Install with 'brew install qemu' "
+                             "or pass --qemu-bin /path/to/qemu-system-x86_64.\n");
+        return 1;
+    }
 
     /* Never start a bundle that would die inside the dynamic loader: say why
        and what to do instead of printing loader errors. */

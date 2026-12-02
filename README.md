@@ -48,9 +48,30 @@ Build outputs:
 
 `wrapper-lite-qemu` is the recommended launcher. It boots the prebuilt guest
 (the `qemu/` assets) in QEMU and forwards the guest's HTTP service to the host,
-so no rooted device or native chroot is required. Prebuilt releases already
-bundle QEMU plus its firmware in `qemu/bin/` for Linux, macOS, Windows and
-Android.
+so no rooted device or native chroot is required. Linux, Windows and Android
+packages bundle QEMU and its firmware. The macOS Apple Silicon package contains
+the launcher and guest files and uses QEMU installed on the Mac.
+
+### macOS (Apple Silicon)
+
+Download the `wrapper-lite-qemu-macos-aarch64` workflow artifact and unzip it.
+Extract the inner archive into a writable folder and keep its `qemu/` directory
+alongside the launcher.
+
+```bash
+brew install qemu
+mkdir -p wrapper-lite-mac
+tar -xzf wrapper-lite-qemu-macos-aarch64.tar.gz -C wrapper-lite-mac
+cd wrapper-lite-mac
+./wrapper-lite-qemu
+```
+
+In another terminal, check `curl -fsS http://127.0.0.1:12340/status`. The guest is
+x86_64 and uses TCG software emulation on Apple Silicon. If QEMU is installed
+outside the standard Homebrew prefix and is absent from `PATH`, pass
+`--qemu-bin /path/to/qemu-system-x86_64`.
+
+### Build or run the launcher from source
 
 ```bash
 # one-time: build the launcher (or download a prebuilt release)
@@ -61,17 +82,19 @@ c++ -std=c++11 -O2 -o wrapper-lite-qemu wrapper-lite-qemu.cpp
 ./wrapper-lite-qemu
 ```
 
-The launcher locates the QEMU binary in this order:
+On Linux, Windows and Android, the launcher locates the QEMU binary in this
+order:
 
 1. `--qemu-bin <path>` / `QEMU_BIN`
 2. `qemu/bin/` (bundled)
 3. `PATH`
 
-The bundled QEMU is preferred so that the firmware (`-L qemu/bin`), the QEMU
-modules (`QEMU_MODULE_DIR`) and the support libraries (`qemu/lib`) always come
-from the same package. `-L`, `LD_LIBRARY_PATH` and `QEMU_MODULE_DIR` are only
-adjusted for the bundled QEMU; a system QEMU keeps its own libraries, modules
-and firmware.
+On macOS the order is explicit override, `PATH`, the host architecture's
+standard Homebrew directory, then an older bundle's `qemu/bin/` if present.
+
+Bundled QEMU uses the firmware (`-L qemu/bin`), modules (`QEMU_MODULE_DIR`)
+and support libraries (`qemu/lib`) from the package. A system QEMU keeps its own
+libraries, modules and firmware.
 
 A package never ships glibc (`libc.so.6`, `libm.so.6`): the ELF interpreter is
 always the host's and cannot be replaced through `LD_LIBRARY_PATH`, so the
