@@ -157,7 +157,7 @@ jobs:
             os: windows-2022
             artifact_suffix: windows-x86_64
           - name: macos-aarch64
-            os: macos-14
+            os: macos-latest
             artifact_suffix: macos-aarch64
 
     runs-on: ${{ matrix.os }}
