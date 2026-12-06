@@ -115,13 +115,29 @@ void set_device_info(const char* device_info);
 void set_base_dir(const char* dir);
 void set_credentials(const char* user, const char* pass);
 void set_verification_code_provider(bool (*provider)(std::string&));
-/* Align original wrapper: offline accounts use download path, online use play path. */
-std::string get_m3u8(const std::string& adamId);
+enum class M3u8Source { Playback, Download };
+enum class M3u8Outcome {
+    NotAttempted, Success, NoResponse, SdkError, AuthorizationDenied,
+    NoResource, EmptyAddress, SdkException
+};
+struct M3u8Attempt {
+    M3u8Source source = M3u8Source::Playback;
+    M3u8Outcome outcome = M3u8Outcome::NotAttempted;
+    int sdk_error_code = 0; // Playback or Store SDK code, depending on source
+    long store_failure_type = 0;
+};
+struct M3u8Diagnostics {
+    M3u8Attempt primary;
+    M3u8Attempt fallback;
+};
+/* Offline accounts prefer the download path, online accounts prefer playback. */
+std::string get_m3u8(const std::string& adamId, M3u8Diagnostics* diagnostics = nullptr);
 struct M3u8PlaybackResult {
     std::string url;
     int authorization_status = 0; // 401 or 403 when explicitly reported by the SDK
 };
-M3u8PlaybackResult get_m3u8_playback(const std::string& adamId);
+M3u8PlaybackResult get_m3u8_playback(const std::string& adamId,
+                                      M3u8Diagnostics* diagnostics = nullptr);
 std::string get_key(const std::string& adamId, const std::string& uri,
                              uint8_t* ctx, uint8_t* state,
                              uint64_t* rcx, uint64_t* rax, uint64_t* rdx,

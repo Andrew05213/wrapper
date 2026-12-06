@@ -74,9 +74,19 @@ struct PlaybackLock {
     std::unique_lock<PlaybackAdmission> turn = take_playback_turn();
     std::lock_guard<std::mutex> sdk{g_playback_mutex};
 };
+
+std::string copy_media_url(library_string& url, M3u8Attempt& attempt) {
+    const char* data = url.data();
+    if (!data || !*data) {
+        attempt.outcome = M3u8Outcome::EmptyAddress;
+        return {};
+    }
+    std::string address(data);
+    attempt.outcome = M3u8Outcome::Success;
+    return address;
 }
 
-const char* get_m3u8_download(unsigned long adam) {
+std::string get_m3u8_download(unsigned long adam, M3u8Attempt& attempt) {
     alignas(std::max_align_t) uint8_t purchase_request[1024] = {};
     _ZN17storeservicescore15PurchaseRequestC2ERKNSt6__ndk110shared_ptrINS_14RequestContextEEE(purchase_request, &g_reqCtx);
     library_object_guard request_owner(purchase_request, _ZN17storeservicescore15PurchaseRequestD2Ev);
@@ -89,24 +99,39 @@ const char* get_m3u8_download(unsigned long adam) {
     _ZN17storeservicescore15PurchaseRequest16setBuyParametersERKNSt6__ndk112basic_stringIcNS1_11char_traitsIcEENS1_9allocatorIcEEEE(purchase_request, &bp);
     _ZN17storeservicescore15PurchaseRequest3runEv(purchase_request);
     struct shared_ptr* response = _ZNK17storeservicescore15PurchaseRequest8responseEv(purchase_request);
-    if (!response || !response->obj) return nullptr;
+    if (!response || !response->obj) {
+        attempt.outcome = M3u8Outcome::NoResponse;
+        return {};
+    }
     struct shared_ptr* error = _ZN17storeservicescore16PurchaseResponse5errorEv(response->obj);
-    if (!error || error->obj) return nullptr;
+    if (!error || error->obj) {
+        attempt.outcome = M3u8Outcome::SdkError;
+        if (error) {
+            const auto* code = _ZNK17storeservicescore19StoreErrorCondition9errorCodeEv(error->obj);
+            if (code) attempt.sdk_error_code = *code;
+            const auto* failure_type = _ZNK17storeservicescore19StoreErrorCondition17externalErrorCodeEv(error->obj);
+            if (failure_type) attempt.store_failure_type = *failure_type;
+        }
+        return {};
+    }
 
+    attempt.outcome = M3u8Outcome::NoResource;
     library_shared_vector items(_ZNK17storeservicescore16PurchaseResponse5itemsEv(response->obj));
-    if (!items.value.begin || items.value.begin == items.value.end) return nullptr;
+    if (!items.value.begin || items.value.begin == items.value.end) return {};
     auto* firstItem = static_cast<struct shared_ptr*>(items.value.begin);
-    if (!firstItem->obj) return nullptr;
+    if (!firstItem->obj) return {};
     library_shared_vector assets(_ZNK17storeservicescore12PurchaseItem6assetsEv(firstItem->obj));
-    if (!assets.value.begin || assets.value.begin == assets.value.end) return nullptr;
+    if (!assets.value.begin || assets.value.begin == assets.value.end) return {};
     auto* lastAsset = static_cast<struct shared_ptr*>(assets.value.end) - 1;
-    if (!lastAsset->obj) return nullptr;
+    if (!lastAsset->obj) return {};
     library_string url;
     _ZNK17storeservicescore13PurchaseAsset3URLEv(&url.value, lastAsset->obj);
-    return url.data() ? strdup(url.data()) : nullptr;
+    return copy_media_url(url, attempt);
 }
 
-const char* get_m3u8_play(unsigned long adam, int* authorization_status) {
+bool is_playback_denial(int code) { return code == 401 || code == 403; }
+
+std::string get_m3u8_play(unsigned long adam, M3u8Attempt& attempt) {
     union std_string HLS = new_std_string("HLS");
     /* vector<string> bounds are byte addresses spanning one entire string. */
     struct std_vector HLSParam = {&HLS, &HLS + 1, &HLS + 1};
@@ -116,21 +141,39 @@ const char* get_m3u8_play(unsigned long adam, int* authorization_status) {
     _ZN22SVPlaybackLeaseManager12requestAssetERKmRKNSt6__ndk16vectorINS2_12basic_stringIcNS2_11char_traitsIcEENS2_9allocatorIcEEEENS7_IS9_EEEERKb(
         &result.value, leaseMgr, &adam, &HLSParam, &z0);
 
-    if (!result.value.obj) return nullptr;
+    if (!result.value.obj) {
+        attempt.outcome = M3u8Outcome::NoResponse;
+        return {};
+    }
+    attempt.outcome = M3u8Outcome::NoResource;
     if (!_ZNK23SVPlaybackAssetResponse13hasValidAssetEv(result.value.obj)) {
-        if (authorization_status) {
-            const int* code = _ZNK23SVPlaybackAssetResponse9errorCodeEv(result.value.obj);
-            if (code && (*code == 401 || *code == 403)) *authorization_status = *code;
+        const int* code = _ZNK23SVPlaybackAssetResponse9errorCodeEv(result.value.obj);
+        if (code && *code) {
+            attempt.sdk_error_code = *code;
+            attempt.outcome = is_playback_denial(*code) ? M3u8Outcome::AuthorizationDenied
+                                                       : M3u8Outcome::SdkError;
         }
-        return nullptr;
+        return {};
     }
 
     struct shared_ptr* playbackAsset = _ZNK23SVPlaybackAssetResponse13playbackAssetEv(result.value.obj);
-    if (!playbackAsset || !playbackAsset->obj) return nullptr;
+    if (!playbackAsset || !playbackAsset->obj) return {};
 
     library_string m3u8;
     _ZNK17storeservicescore13PlaybackAsset9URLStringEv(&m3u8.value, static_cast<uint8_t*>(playbackAsset->obj));
-    return m3u8.data() ? strdup(m3u8.data()) : nullptr;
+    return copy_media_url(m3u8, attempt);
+}
+
+std::string lookup_media_url(unsigned long adam, M3u8Source source, M3u8Attempt& attempt) {
+    attempt.source = source;
+    try {
+        return source == M3u8Source::Playback ? get_m3u8_play(adam, attempt)
+                                              : get_m3u8_download(adam, attempt);
+    } catch (...) {
+        attempt.outcome = M3u8Outcome::SdkException;
+        throw;
+    }
+}
 }
 
 /* getPersistentKey() returns an owning shared_ptr, and nothing in the library
@@ -324,33 +367,34 @@ static int capture_content_template(const std::string& adam, const std::string& 
     return 0;
 }
 
-std::string get_m3u8(const std::string& adamId) {
-    unsigned long adamID = strtoul(adamId.c_str(), nullptr, 10);
-    if (adamID == 0) return "";
+std::string get_m3u8(const std::string& adamId, M3u8Diagnostics* diagnostics) {
+    M3u8Diagnostics local;
+    auto& attempts = diagnostics ? *diagnostics : local;
+    attempts = {};
+    const unsigned long adam = strtoul(adamId.c_str(), nullptr, 10);
+    if (!adam) return {};
+
     PlaybackLock lock;
-    const char* m3u8 = nullptr;
-    if (offlineFlag) {
-        m3u8 = get_m3u8_download(adamID);
-        if (!m3u8) m3u8 = get_m3u8_play(adamID);
-    } else {
-        m3u8 = get_m3u8_play(adamID);
-        if (!m3u8) m3u8 = get_m3u8_download(adamID);
-    }
-    if (!m3u8) return "";
-    std::string result(m3u8);
-    free((void*)m3u8);
-    return result;
+    const auto primary = offlineFlag ? M3u8Source::Download : M3u8Source::Playback;
+    auto url = lookup_media_url(adam, primary, attempts.primary);
+    if (!url.empty() || attempts.primary.outcome == M3u8Outcome::AuthorizationDenied) return url;
+
+    const auto fallback = offlineFlag ? M3u8Source::Playback : M3u8Source::Download;
+    return lookup_media_url(adam, fallback, attempts.fallback);
 }
 
-M3u8PlaybackResult get_m3u8_playback(const std::string& adamId) {
+M3u8PlaybackResult get_m3u8_playback(const std::string& adamId, M3u8Diagnostics* diagnostics) {
+    M3u8Diagnostics local;
+    auto& attempts = diagnostics ? *diagnostics : local;
+    attempts = {};
     M3u8PlaybackResult result;
     const unsigned long adam = strtoul(adamId.c_str(), nullptr, 10);
     if (!adam) return result;
 
     PlaybackLock lock;
-    std::unique_ptr<char, decltype(&free)> url(
-        const_cast<char*>(get_m3u8_play(adam, &result.authorization_status)), &free);
-    if (url) result.url = url.get();
+    result.url = lookup_media_url(adam, M3u8Source::Playback, attempts.primary);
+    if (attempts.primary.outcome == M3u8Outcome::AuthorizationDenied)
+        result.authorization_status = attempts.primary.sdk_error_code;
     return result;
 }
 
