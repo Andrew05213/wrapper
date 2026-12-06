@@ -244,6 +244,52 @@ static std::string b64_encode(const uint8_t* data, size_t len) {
 }
 
 
+static const char* m3u8_outcome_name(M3u8Outcome outcome) {
+    switch (outcome) {
+        case M3u8Outcome::Success: return "success";
+        case M3u8Outcome::NoResponse: return "sdk_no_response";
+        case M3u8Outcome::SdkError: return "sdk_error";
+        case M3u8Outcome::AuthorizationDenied: return "authorization_denied";
+        case M3u8Outcome::NoResource: return "no_resource";
+        case M3u8Outcome::EmptyAddress: return "empty_address";
+        case M3u8Outcome::SdkException: return "sdk_exception";
+        case M3u8Outcome::NotAttempted: break;
+    }
+    return "not_attempted";
+}
+
+static void add_m3u8_attempt(cJSON* attempts, const M3u8Attempt& attempt, bool fallback) {
+    if (attempt.outcome == M3u8Outcome::NotAttempted) return;
+    auto* entry = cJSON_CreateObject();
+    const bool playback = attempt.source == M3u8Source::Playback;
+    cJSON_AddStringToObject(entry, "path", playback ? "playback" : "download");
+    cJSON_AddStringToObject(entry, "outcome", m3u8_outcome_name(attempt.outcome));
+    cJSON_AddBoolToObject(entry, "fallback", fallback);
+    if (attempt.sdk_error_code)
+        cJSON_AddNumberToObject(entry, playback ? "playbackErrorCode" : "storeErrorCode",
+                                attempt.sdk_error_code);
+    if (!playback && attempt.store_failure_type >= INT32_MIN &&
+        attempt.store_failure_type <= INT32_MAX && attempt.store_failure_type != 0)
+        cJSON_AddNumberToObject(entry, "storeFailureType", attempt.store_failure_type);
+    cJSON_AddItemToArray(attempts, entry);
+}
+
+static void report_m3u8_lookup(const M3u8Diagnostics& diagnostics) {
+    if (diagnostics.primary.outcome == M3u8Outcome::NotAttempted) return;
+    auto level = LogLevel::Warn;
+    if (diagnostics.primary.outcome == M3u8Outcome::Success) level = LogLevel::Debug;
+    if (diagnostics.fallback.outcome == M3u8Outcome::Success) level = LogLevel::Info;
+    auto& logger = Logger::get();
+    if (!logger.enabled(level)) return;
+
+    auto* attempts = cJSON_CreateArray();
+    add_m3u8_attempt(attempts, diagnostics.primary, false);
+    add_m3u8_attempt(attempts, diagnostics.fallback, true);
+    auto event = json_dump(attempts);
+    cJSON_Delete(attempts);
+    logger.log(level, "m3u8_lookup %s", event.c_str());
+}
+
 /* ============================== */
 /*     HTTP Handlers              */
 /* ============================== */
@@ -255,22 +301,36 @@ static void handle_m3u8(const httplib::Request& req, httplib::Response& res) {
         return;
     }
 
+    const bool playback_only = req.has_param("source");
+    if (playback_only &&
+        (req.get_param_value_count("source") != 1 || req.get_param_value("source") != "playback")) {
+        res.set_content(json_error(400, "invalid source"), "application/json");
+        return;
+    }
+
+    M3u8Diagnostics diagnostics;
     std::string m3u8;
-    if (req.has_param("source")) {
-        if (req.get_param_value_count("source") != 1 || req.get_param_value("source") != "playback") {
-            res.set_content(json_error(400, "invalid source"), "application/json");
-            return;
+    int authorization_status = 0;
+    try {
+        if (playback_only) {
+            auto result = get_m3u8_playback(adamId, &diagnostics);
+            authorization_status = result.authorization_status;
+            m3u8 = std::move(result.url);
+        } else {
+            m3u8 = get_m3u8(adamId, &diagnostics);
         }
-        auto result = get_m3u8_playback(adamId);
-        if (result.authorization_status) {
-            res.status = result.authorization_status;
-            res.set_content(json_error(result.authorization_status, "playback authorization denied"),
-                            "application/json");
-            return;
-        }
-        m3u8 = std::move(result.url);
-    } else {
-        m3u8 = get_m3u8(adamId);
+    } catch (...) {
+        report_m3u8_lookup(diagnostics);
+        res.status = 500;
+        res.set_content(json_error(500, "internal error"), "application/json");
+        return;
+    }
+    report_m3u8_lookup(diagnostics);
+    if (authorization_status) {
+        res.status = authorization_status;
+        res.set_content(json_error(authorization_status, "playback authorization denied"),
+                        "application/json");
+        return;
     }
     if (m3u8.empty()) {
         res.set_content(json_error(404, "failed to get m3u8"), "application/json");

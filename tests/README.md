@@ -54,7 +54,10 @@ g++ -std=c++11 -O1 -g -fsanitize=address,undefined \
 ```
 
 The test checks that every owning reference, request and returned string is
-released across 16,000 calls. Sandboxes that prevent LeakSanitizer from reading
+released across 18,000 requests, including non-null empty addresses and
+fallback in both directions. The HTTP route fixture checks the legacy JSON
+envelopes, playback-only denial statuses and per-attempt diagnostic privacy.
+Sandboxes that prevent LeakSanitizer from reading
 process state can use `ASAN_OPTIONS=detect_leaks=0 /tmp/test-playback`; the
 explicit lifetime checks and AddressSanitizer checks still run.
 
