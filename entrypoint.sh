@@ -1,21 +1,24 @@
 #!/bin/sh
 set -e
 
-TOKEN_DB_PATH="/app/rootfs/data/data/com.apple.android.music/files/mpl_db/kvs.sqlitedb"
+# Centralized directory configuration.
+ROOTFS_DIR="/app/rootfs"
+BASE_DIR="/data"
+DATA_DIR="${ROOTFS_DIR}${BASE_DIR}"
+TOKEN_DB_PATH="${DATA_DIR}/mpl_db/kvs.sqlitedb"
 
-if [ ! -d "/app/rootfs/data/data/com.apple.android.music/files" ]; then
-  mkdir -p "/app/rootfs/data/data/com.apple.android.music/files"
-fi
+# Ensure the account database directory exists.
+mkdir -p "${DATA_DIR}/mpl_db"
 
-if [ "$(stat -c %U "/app/rootfs/data")" != "root" ] || [ "$(stat -c %G "/app/rootfs/data")" != "root" ]; then
-  chown -R root:root "/app/rootfs/data"
+if [ "$(stat -c %U "$DATA_DIR")" != "root" ] || [ "$(stat -c %G "$DATA_DIR")" != "root" ]; then
+  chown -R root:root "$DATA_DIR"
 fi
 
 # Let the Android layer resolve through the container's DNS instead of a
 # hardcoded public resolver.
-mkdir -p /app/rootfs/etc
+mkdir -p "${ROOTFS_DIR}/etc"
 if [ -s /etc/resolv.conf ]; then
-  cp /etc/resolv.conf /app/rootfs/etc/resolv.conf
+  cp /etc/resolv.conf "${ROOTFS_DIR}/etc/resolv.conf"
 fi
 
 if [ ! -f "$TOKEN_DB_PATH" ]; then
@@ -28,14 +31,14 @@ if [ ! -f "$TOKEN_DB_PATH" ]; then
   ./wrapper-lite-rootless \
     --login "${USERNAME}:${PASSWORD}" \
     --code-from-file \
-    --base-dir /data \
+    --base-dir "$BASE_DIR" \
     --host 0.0.0.0 \
     --port 12340 \
     "$@"
 fi
 
 exec ./wrapper-lite-rootless \
-  --base-dir /data \
+  --base-dir "$BASE_DIR" \
   --host 0.0.0.0 \
   --port 12340 \
   "$@"
