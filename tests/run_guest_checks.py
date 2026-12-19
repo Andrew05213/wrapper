@@ -1,6 +1,5 @@
 """Run both Android ABI fixtures in an ephemeral guest with no NIC or data disk."""
 import argparse
-import gzip
 import os
 from pathlib import Path
 import shutil
@@ -11,6 +10,10 @@ import tempfile
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--kernel', type=Path, required=True)
+    parser.add_argument('--kernel-config', type=Path,
+                        help='select the production initramfs codec using this kernel config')
+    parser.add_argument('--check-service', action='store_true',
+                        help='start the built Lite server and check /status over guest loopback')
     parser.add_argument('--auth-binary', type=Path, required=True)
     parser.add_argument('--ownership-binary', type=Path, required=True)
     parser.add_argument('--busybox', type=Path, default=Path('/bin/busybox'))
@@ -35,6 +38,25 @@ def main():
             target.chmod(0o755)
         (stage / 'system/bin/linker64').chmod(0o755)
         init = stage / 'init'
+        startup = ''
+        if args.check_service:
+            (stage / 'system/bin/lite').chmod(0o755)
+            startup = '''/bin/busybox ip link set lo up
+/bin/busybox mkdir /data/startup
+echo '{"music_token":"SECRET_fixture","storefront_id":"143441-1,29"}' > /data/startup/token_cache.json
+/system/bin/lite --debug --dns 127.0.0.1 --base-dir /data/startup &
+server=$!
+for i in 1 2 3 4 5 6 7 8 9 10; do
+    status=$(/bin/busybox wget -q -T 2 -O - http://127.0.0.1:12340/status) && break
+    /bin/busybox sleep 1
+done
+if [ "$status" = '{"code":0,"msg":"SUCCESS","data":{"regions":["us"]}}' ]; then
+    echo SERVICE_STATUS_PASSED
+fi
+kill -TERM "$server"
+wait "$server"
+echo SERVICE_EXIT=$?
+'''
         init.write_text('''#!/bin/busybox sh
 /bin/busybox mount -t proc proc /proc
 /bin/busybox mount -t sysfs sysfs /sys
@@ -45,8 +67,7 @@ def main():
 echo OWNERSHIP_EXIT=$?
 /system/bin/auth-library-abi
 echo AUTH_EXIT=$?
-/bin/busybox poweroff -f
-''')
+''' + startup + '/bin/busybox poweroff -f\n')
         init.chmod(0o755)
         for name in ('proc', 'sys', 'dev'):
             (stage / name).mkdir(exist_ok=True)
@@ -55,7 +76,9 @@ echo AUTH_EXIT=$?
                                  cwd=stage, input=b'\0'.join(entries) + b'\0',
                                  stdout=subprocess.PIPE, check=True).stdout
         initrd = work / 'checks.cpio.gz'
-        initrd.write_bytes(gzip.compress(archive, compresslevel=1, mtime=0))
+        with initrd.open('wb') as output:
+            subprocess.run(['bash', repo / 'qemu/compress-initramfs.sh', args.kernel_config or ''],
+                           input=archive, stdout=output, check=True)
         command = [args.qemu, '-accel', 'tcg,tb-size=64', '-cpu', 'max', '-m', '512', '-smp', '2',
                    '-kernel', str(args.kernel.resolve()), '-initrd', str(initrd),
                    '-append', 'console=ttyS0 quiet panic=-1', '-display', 'none',
@@ -68,6 +91,9 @@ echo AUTH_EXIT=$?
         except subprocess.TimeoutExpired:
             raise SystemExit('Guest ABI checks timed out; see the guest log')
         log = args.log.read_text(errors='replace')
+        if args.check_service and ('SERVICE_STATUS_PASSED' not in log or 'SERVICE_EXIT=0' not in log
+                                   or 'web_token_fetch_ms=' in log or 'devtoken:' in log):
+            raise SystemExit('Offline Lite startup check failed; see the guest log')
         if result.returncode or any(marker not in log for marker in (
                 '10000 Android ABI ownership cycles passed', 'AUTH_ABI_PASSED', 'NATIVE_UI_ABI_PASSED',
                 'FAIRPLAY_STATUS_ABI_PASSED',
