@@ -1,62 +1,100 @@
 #!/bin/busybox sh
+boot_failed() {
+    echo "[init] boot failed: $1"
+    /bin/busybox poweroff -f
+    exit 1
+}
+
+load_modules() {
+    # Built-in drivers need no insmod. Check the actual devices before use.
+    for mod in "$@"; do
+        [ -f "/$mod.ko" ] || continue
+        /bin/busybox insmod "/$mod.ko" 2>/dev/null || true
+    done
+}
+
 /bin/busybox mkdir -p /proc /sys /dev
 /bin/busybox mount -t proc proc /proc
 /bin/busybox mount -t sysfs sysfs /sys
 /bin/busybox mount -t devtmpfs devtmpfs /dev
-/bin/busybox mkdir -p /dev/pts
+/bin/busybox mkdir -p /dev/pts /etc /data
 /bin/busybox mount -t devpts devpts /dev/pts 2>/dev/null || true
 /bin/busybox hostname wrapper-lite
 
-# NIC
-/bin/busybox insmod /e1000.ko 2>/dev/null || true
+# Start the NIC early so link negotiation overlaps the disk setup.
+load_modules virtio virtio_ring virtio_pci_modern_dev virtio_pci_legacy_dev virtio_pci
+if [ -f /.lite-split ]; then
+    load_modules failover net_failover virtio_net
+else
+    load_modules e1000
+fi
 /bin/busybox ip link set lo up
-/bin/busybox ip link set eth0 up 2>/dev/null || true
-/bin/busybox ip addr add 10.0.2.15/24 dev eth0 2>/dev/null || true
-/bin/busybox ip route add default via 10.0.2.2 dev eth0 2>/dev/null || true
-
-# Slirp answers DNS at 10.0.2.3 and forwards it to the host's resolvers, so the
-# Android layer does not need a hardcoded public resolver.
-/bin/busybox mkdir -p /etc
-/bin/busybox echo "nameserver 10.0.2.3" > /etc/resolv.conf
-
-# Data disk (virtio-blk over PCI + ext4)
-# Avoid launching an insmod process for every built-in driver.
-for mod in virtio virtio_ring virtio_pci_modern_dev virtio_pci_legacy_dev virtio_pci virtio_blk \
-           crc16 crc32c_generic libcrc32c jbd2 mbcache ext4; do
-    [ -f "/$mod.ko" ] || continue
-    /bin/busybox insmod "/$mod.ko" 2>/dev/null || true
-done
-
-/bin/busybox mkdir -p /data
-for _ in 1 2 3 4 5 6 7 8 9 10; do
-    [ -e /dev/vda ] && break
-    /bin/busybox sleep 1
-done
-/bin/busybox mount -t ext4 /dev/vda /data 2>/dev/null || echo "[init] data disk mount failed"
-
-# Host-provided lite args, one argument per line.
-/bin/busybox rm -f /data/.lite-qemu-args
-/bin/busybox insmod /qemu_fw_cfg.ko 2>/dev/null || true
-if [ -f /sys/firmware/qemu_fw_cfg/by_name/lite_args/raw ]; then
-    /bin/busybox cat /sys/firmware/qemu_fw_cfg/by_name/lite_args/raw > /data/.lite-qemu-args
+if ! /bin/busybox ip link set eth0 up ||
+   ! /bin/busybox ip addr add 10.0.2.15/24 dev eth0 ||
+   ! /bin/busybox ip route add default via 10.0.2.2 dev eth0; then
+    [ ! -f /.lite-split ] || boot_failed network
 fi
+echo "nameserver 10.0.2.3" > /etc/resolv.conf
 
-# Fallback: kernel cmdline base64 (only if base64 applet is available)
-if [ ! -s /data/.lite-qemu-args ] && /bin/busybox base64 --help >/dev/null 2>&1; then
-    for w in $(cat /proc/cmdline); do
-        case "$w" in
-            lite_args_b64=*)
-                echo "${w#lite_args_b64=}" | /bin/busybox base64 -d > /data/.lite-qemu-args
-            ;;
-        esac
+load_modules virtio_blk crc16 crc32c_generic libcrc32c jbd2 mbcache ext4 qemu_fw_cfg
+
+if [ -f /.lite-split ]; then
+    # Device discovery order can change. Never mount an unrecognized disk,
+    # format a missing data volume, or serve from a temporary /data.
+    data_disk=
+    system_disk=
+    for _ in 1 2 3 4 5 6 7 8 9 10; do
+        for block in /sys/block/vd*; do
+            [ -r "$block/serial" ] || continue
+            serial=
+            read -r serial < "$block/serial"
+            read -r ro < "$block/ro" || boot_failed disk
+            case "$serial:$ro" in
+                lite-data:0) data_disk=/dev/${block##*/} ;;
+                lite-system:1) system_disk=/dev/${block##*/} ;;
+            esac
+        done
+        [ -b "$data_disk" ] && [ -b "$system_disk" ] && break
+        /bin/busybox sleep 1
     done
+    [ -b "$system_disk" ] || boot_failed system
+    [ -b "$data_disk" ] || boot_failed data
+    /bin/busybox mount -t ext4 -o ro,noload "$system_disk" /system || boot_failed system
+    /bin/busybox grep -q ' /system ext4 ro' /proc/mounts || boot_failed system
+    [ -x /system/bin/lite ] && [ -x /system/bin/linker64 ] || boot_failed system
+    /bin/busybox mount -t ext4 -o rw "$data_disk" /data || boot_failed data
+    /bin/busybox grep -q ' /data ext4 rw' /proc/mounts || boot_failed data
+    # A previous standalone boot may have left its argument file here.
+    /bin/busybox rm -f /data/.lite-qemu-args || boot_failed arguments
+    echo "[init] split mounts ready"
+    # fw_cfg raw sysfs attributes can report size 0 even with readable data.
+    # Validate a line, then let Lite reopen the attribute directly.
+    args=/sys/firmware/qemu_fw_cfg/by_name/opt/lite_args/raw
+    read -r _ < "$args" || boot_failed arguments
+else
+    # Standalone images retain the original single-disk and argument protocol.
+    for _ in 1 2 3 4 5 6 7 8 9 10; do
+        [ -e /dev/vda ] && break
+        /bin/busybox sleep 1
+    done
+    /bin/busybox mount -t ext4 /dev/vda /data 2>/dev/null || echo "[init] data disk mount failed"
+    args=/data/.lite-qemu-args
+    /bin/busybox rm -f "$args"
+    if [ -f /sys/firmware/qemu_fw_cfg/by_name/lite_args/raw ]; then
+        /bin/busybox cat /sys/firmware/qemu_fw_cfg/by_name/lite_args/raw > "$args"
+    fi
+    if [ ! -s "$args" ]; then
+        for word in $(/bin/busybox cat /proc/cmdline); do
+            case "$word" in
+                lite_args_b64=*) echo "${word#lite_args_b64=}" | /bin/busybox base64 -d > "$args" ;;
+            esac
+        done
+    fi
 fi
 
-/bin/busybox chmod +x /system/bin/lite /system/bin/linker64 2>/dev/null || true
-
-if [ -s /data/.lite-qemu-args ]; then
+if [ -f /.lite-split ] || [ -s "$args" ]; then
     echo "[init] wrapper-lite QEMU guest (custom args from file)"
-    LITE_ARGS_FILE=/data/.lite-qemu-args /system/bin/lite
+    LITE_ARGS_FILE="$args" /system/bin/lite
     echo "[init] lite exited, powering off..."
     /bin/busybox poweroff -f
 else
