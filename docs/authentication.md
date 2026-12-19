@@ -333,7 +333,9 @@ Return a fresh six-digit code, or false to cancel. The provider must not modify
   JSON for passwords containing line breaks; CRLF argument files are not the
   transport format.
 * `--login-stdin` reads a JSON line with `appleEmail` and `applePassword`, and
-  subsequent `{"code":"123456"}` lines on code challenges. JSON is decoded
+  subsequent `{"code":"123456"}` lines on code challenges. Combining it with
+  `--code-from-file` keeps credentials on stdin and reads codes from
+  `<base-dir>/2fa.txt`, as used by Docker. JSON is decoded
   once. Limits are 512 UTF-8 bytes for the account, 4096 for the password and
   32768 for the JSON record. Truncated records, duplicate fields, escaped NUL
   and trailing data are rejected. This generic transport accepts only those

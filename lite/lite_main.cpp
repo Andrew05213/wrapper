@@ -653,11 +653,13 @@ int main(int argc, char* argv[]) {
                 LOG_ERROR("auth_invalid_credentials");
                 return 1;
             }
-            set_verification_code_provider(+[](std::string& code) {
-                LOG_INFO("auth_verification_code_requested");
-                fflush(stdout);
-                return auth_input::read_code(stdin, code);
-            });
+            if (!g_code_from_file) {
+                set_verification_code_provider(+[](std::string& code) {
+                    LOG_INFO("auth_verification_code_requested");
+                    fflush(stdout);
+                    return auth_input::read_code(stdin, code);
+                });
+            }
         } else {
             auto colon = g_login_credentials.find(':');
             if (colon == std::string::npos) {

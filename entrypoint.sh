@@ -28,15 +28,16 @@ if [ ! -f "$TOKEN_DB_PATH" ]; then
     exit 1
   fi
   echo "Running login (place 2FA code into mounted data/2fa.txt if required)..."
-  ./wrapper-lite-rootless \
-    --login "${USERNAME}:${PASSWORD}" \
-    --code-from-file \
-    --base-dir "$BASE_DIR" \
-    --host 0.0.0.0 \
-    --port 12340 \
-    "$@"
+  # Encode directly from the environment. No credentials in argv, temporary
+  # files or the environment inherited by the login process.
+  jq -cn '{appleEmail: env.USERNAME, applePassword: env.PASSWORD}' | (
+    unset USERNAME PASSWORD
+    exec ./wrapper-lite-rootless --login-stdin --code-from-file \
+      --base-dir "$BASE_DIR" --host 0.0.0.0 --port 12340 "$@"
+  )
 fi
 
+unset USERNAME PASSWORD
 exec ./wrapper-lite-rootless \
   --base-dir "$BASE_DIR" \
   --host 0.0.0.0 \

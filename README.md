@@ -88,9 +88,15 @@ list.
 docker build -t wrapper-lite:local .
 docker run --privileged -p 12340:12340 \
   -v ./rootfs/data:/app/rootfs/data \
-  -e USERNAME=... -e PASSWORD=... \
+  -e USERNAME -e PASSWORD \
   wrapper-lite:local
 ```
+
+For the first login, supply `USERNAME` and `PASSWORD` through the host
+environment. The entrypoint passes credentials as JSON over stdin. If a code
+is requested, put it in the mounted `data/2fa.txt`. Once
+`data/mpl_db/kvs.sqlitedb` exists, omit both variables. Docker administrators
+can still inspect the container's original environment.
 
 ## HTTP API
 
