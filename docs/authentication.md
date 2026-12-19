@@ -282,7 +282,11 @@ Here the HTTP request returned a response without a usable new token. The child
 used the existing token and the parent still had to read back and save the cache.
 A missing or unreadable fallback reports `cache_read_failed`, while unusable
 contents report `cache_invalid`. Those failures can be followed by a retry.
-`retry_succeeded` describes the child refresh, and `retry_exhausted` reports
+On an actual HTTP 401 from the first Music User Token request, Lite fetches
+the developer token once more before cache fallback. It retries that request
+only if the assertion changed. Both calls keep `attempt=1`. A 403, an empty
+HTTP 200 result or a missing status does not trigger this extra fetch.
+`retry_succeeded` includes this recovery, and `retry_exhausted` reports
 that all five attempts failed. Raw file write failures are reported at the
 point of failure. The parent still decides whether the resulting files are
 usable. Use the original terminal event or process exit to decide final outcome.

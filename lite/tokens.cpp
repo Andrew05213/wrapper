@@ -240,9 +240,33 @@ static bool refresh_tokens_impl(std::string& out_storefront, std::string& out_de
                      TokenStage::DeveloperTokenFile, attempt);
 
     int music_http = 0;
-    auto musicToken = fetch_token([&] {
-        return get_music_user_token_impl(devToken.get(), sf, attempt ? &music_http : nullptr);
-    }, TokenStage::MusicUserToken, TokenReason::MusicUserTokenFetchFailed, attempt, &music_http);
+    auto fetch_music = [&](const char* assertion) {
+        music_http = 0;
+        return fetch_token([&] {
+            return get_music_user_token_impl(assertion, sf, attempt ? &music_http : nullptr);
+        }, TokenStage::MusicUserToken, TokenReason::MusicUserTokenFetchFailed, attempt, &music_http);
+    };
+    auto musicToken = fetch_music(devToken.get());
+    // One recovery opportunity per login, before falling back to a cached
+    // music token. Only an actual HTTP 401 warrants replacing the assertion.
+    if (!musicToken && attempt == 1 && music_http == 401) {
+        dev_http = 0;
+        try {
+            auto fresh = fetch_token([&] { return get_dev_token_impl(&dev_http); },
+                                     TokenStage::DeveloperToken, TokenReason::DeveloperTokenFetchFailed,
+                                     attempt, &dev_http);
+            if (fresh && strcmp(fresh.get(), devToken.get()) != 0) {
+                musicToken = fetch_music(fresh.get());
+                if (musicToken) {
+                    write_token_file(std::string(g_base_dir) + "/DEV_TOKEN", fresh.get(),
+                                     TokenStage::DeveloperTokenFile, attempt);
+                    report_token_diagnostic(TokenStage::Refresh, TokenReason::RetrySucceeded, attempt);
+                }
+            }
+        } catch (...) {
+            // fetch_token already reported the stage. Keep cache fallback available.
+        }
+    }
     std::string music;
     if (musicToken) {
         music = musicToken.get();
