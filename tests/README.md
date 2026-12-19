@@ -124,3 +124,27 @@ failure prefixes, contention and summary privacy. The HTTP fixture exercises the
 private opt-in, framing, session checks and disconnected replies on loopback.
 For the release-mode timing
 benchmark and measurement definitions, see [Lite native audio processing](../docs/native-processing.md).
+
+## QEMU layout regression and startup timings
+
+On Linux, build Lite and install the [asset prerequisites](../qemu/README.md#build-qemu-assets)
+plus `qemu-system-x86`. Run from the repository root with a clean build tree.
+
+```bash
+QEMU_BUILD_LAYOUT=both bash qemu/build.sh
+c++ -std=c++11 -O2 wrapper-lite-qemu.cpp -o /tmp/lite-launcher
+python3 tests/run_qemu_layouts.py --assets qemu --launcher /tmp/lite-launcher --benchmark-rounds 4
+```
+
+The runner copies the kernel and boot images, creates fresh ext4 data disks
+with a synthetic cache and restricts guest networking to a loopback forward.
+It checks the exact cached `/status` response, reversed disk order, failure
+on invalid data and system volumes, and an unchanged system image. It never
+opens an existing data disk. Use `--qemu` and `--firmware-dir` for local overrides.
+
+Each round alternates the order of legacy and auto (split) boots on TCG with
+two vCPUs, 512 MiB guest RAM and a 64 MiB translation cache. The default is
+one pair. `boot_ms` measures launcher start through the first valid HTTP reply,
+including the test proxy. `qemu_rss_kib` samples host QEMU RSS at that point.
+Round zero checks reversed disks separately. Host filesystem caches remain
+in place. CI checks behavior without setting timing thresholds.

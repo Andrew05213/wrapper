@@ -2,6 +2,7 @@
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import tempfile
 import unittest
@@ -11,7 +12,7 @@ import unittest
 class LauncherTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.temp = tempfile.TemporaryDirectory()
+        cls.temp = tempfile.TemporaryDirectory(prefix='launcher, assets-')
         cls.addClassCleanup(cls.temp.cleanup)
         cls.work = Path(cls.temp.name)
         cls.binary = cls.work / 'wrapper-lite-qemu'
@@ -24,15 +25,28 @@ class LauncherTests(unittest.TestCase):
 import json, os, sys
 from pathlib import Path
 if os.environ.get('CAPTURE_GUEST_ARGS'):
-    argument = next(x for x in sys.argv if x.startswith('name=lite_args,file='))
-    Path(os.environ['CAPTURE_GUEST_ARGS']).write_text(Path(argument.split('file=', 1)[1]).read_text())
+    argument = sys.argv[sys.argv.index('-fw_cfg') + 1]
+    path = argument.split(',file=', 1)[1].replace(',,', ',')
+    assert Path(path).stat().st_mode & 0o077 == 0
+    Path(os.environ['CAPTURE_GUEST_ARGS']).write_text(Path(path).read_text())
 print(json.dumps(sys.argv[1:]))
+sys.exit(int(os.environ.get('FAKE_QEMU_EXIT', '0')))
 ''')
         cls.fake.chmod(0o755)
 
+    def setUp(self):
+        self.assets = self.work / 'qemu'
+        split = self.assets / 'split'
+        split.mkdir()
+        self.addCleanup(shutil.rmtree, split)
+        self.initrd = split / 'initramfs.cpio.gz'
+        self.system = split / 'system.qcow2'
+        self.option_dir = str(self.assets).replace(',', ',,')
+
     def run_launcher(self, *args, **env):
         child_env = os.environ.copy()
-        for key in ('LITE_QEMU_TB_SIZE', 'LITE_QEMU_ACCEL', 'QEMU_BIN', 'LITE_DNS', 'LITE_CA_BUNDLE'):
+        for key in ('LITE_QEMU_TB_SIZE', 'LITE_QEMU_ACCEL', 'LITE_QEMU_LAYOUT', 'QEMU_BIN',
+                    'LITE_DNS', 'LITE_CA_BUNDLE', 'CAPTURE_GUEST_ARGS', 'FAKE_QEMU_EXIT'):
             child_env.pop(key, None)
         child_env.update(env)
         return subprocess.run([str(self.binary), '--qemu-bin', str(self.fake), *args],
@@ -42,6 +56,82 @@ print(json.dumps(sys.argv[1:]))
         result = self.run_launcher(*args, **env)
         self.assertEqual(result.returncode, 0, result.stderr)
         return json.loads(result.stdout)
+
+    def assert_legacy(self, args):
+        self.assertEqual(args[args.index('-initrd') + 1], str(self.assets / 'lite-initramfs.cpio.gz'))
+        self.assertTrue(args[args.index('-nic') + 1].startswith('user,model=e1000,hostfwd=tcp:'))
+        self.assertEqual(args.count('-drive'), 1)
+        self.assertIn(f'file={self.option_dir}/data.img,format=raw,if=virtio', args)
+        self.assertTrue(args[args.index('-fw_cfg') + 1].startswith(
+            f'name=lite_args,file={self.option_dir}/.lite-qemu-args.'))
+        self.assertIn('lite_args_b64=', args[args.index('-append') + 1])
+
+    def test_split_layout_and_guest_transport(self):
+        self.initrd.write_bytes(b'archive')
+        self.system.write_bytes(b'volume')
+        capture = self.work / 'guest-args'
+        result = self.run_launcher('--accel', 'tcg', '--host', '127.0.0.1',
+                                   '--host-port', '61234', '--guest-port', '4321',
+                                   '--login', 'SENTINEL:secret', CAPTURE_GUEST_ARGS=str(capture))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('layout=split', result.stderr)
+        self.assertNotIn('SENTINEL', result.stdout + result.stderr)
+        args = json.loads(result.stdout)
+        self.assertEqual(args[args.index('-initrd') + 1], str(self.initrd))
+        self.assertIn('user,model=virtio-net-pci,hostfwd=tcp:127.0.0.1:61234-:4321', args)
+        self.assertEqual([args[i+1] for i, arg in enumerate(args) if arg == '-drive'], [
+            f'file={self.option_dir}/data.img,format=raw,if=none,id=lite_data',
+            f'file={self.option_dir}/split/system.qcow2,format=qcow2,if=none,id=lite_system,readonly=on'])
+        self.assertEqual([args[i+1] for i, arg in enumerate(args) if arg == '-device'], [
+            'virtio-blk-pci,drive=lite_data,serial=lite-data',
+            'virtio-blk-pci,drive=lite_system,serial=lite-system'])
+        self.assertNotIn('lite_args_b64=', args[args.index('-append') + 1])
+        self.assertTrue(args[args.index('-fw_cfg') + 1].startswith(
+            f'name=opt/lite_args,file={self.option_dir}/.lite-qemu-args.'))
+        self.assertIn('SENTINEL:secret', capture.read_text().splitlines())
+        self.assertFalse(list(self.assets.glob('.lite-qemu-args*')))
+
+    def test_legacy_and_incomplete_assets(self):
+        def check_incomplete():
+            self.assert_legacy(self.qemu_args('--accel', 'tcg'))
+            result = self.run_launcher('--layout', 'split')
+            self.assertNotEqual(result.returncode, 0)
+            self.assertEqual(result.stdout, '')
+            self.assertIn('split requires', result.stderr)
+        check_incomplete()
+        self.initrd.write_bytes(b'archive')
+        check_incomplete()
+        self.system.touch()
+        check_incomplete()
+        self.system.unlink()
+        self.system.mkdir()
+        check_incomplete()
+        self.system.rmdir()
+        self.system.write_bytes(b'volume')
+        self.initrd.unlink()
+        check_incomplete()
+
+    def test_layout_precedence_and_no_replay(self):
+        self.initrd.write_bytes(b'archive')
+        self.system.write_bytes(b'volume')
+        self.assert_legacy(self.qemu_args(LITE_QEMU_LAYOUT='legacy'))
+        self.assert_legacy(self.qemu_args('--layout', 'legacy', LITE_QEMU_LAYOUT='split'))
+        for mode in ('split', 'auto'):
+            capture = self.work / 'guest-args'
+            result = self.run_launcher('--layout', mode, '--accel', 'tcg', LITE_QEMU_LAYOUT='legacy',
+                                       CAPTURE_GUEST_ARGS=str(capture), FAKE_QEMU_EXIT='7')
+            self.assertEqual(result.returncode, 7)
+            self.assertIn(str(self.initrd), json.loads(result.stdout))  # exactly one invocation
+            self.assertNotIn('--layout', capture.read_text().splitlines())
+            self.assertFalse(list(self.assets.glob('.lite-qemu-args*')))
+
+    def test_bad_layout_fails_before_launch(self):
+        for args in (('--layout',), ('--layout', 'SENTINEL')):
+            result = self.run_launcher(*args)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn('--layout', result.stderr)
+            self.assertNotIn('SENTINEL', result.stderr)
+            self.assertEqual(result.stdout, '')
 
     def test_default_tcg_cache_is_bounded(self):
         args = self.qemu_args('--accel', 'tcg')
@@ -53,8 +143,7 @@ print(json.dumps(sys.argv[1:]))
         self.assertIn('tcg,tb-size=128', args)
         args = self.qemu_args('--accel', 'tcg', '--tb-size', '32', LITE_QEMU_TB_SIZE='128')
         self.assertIn('tcg,tb-size=32', args)
-        guest_args = (self.work / 'qemu' / '.lite-qemu-args')
-        self.assertFalse(guest_args.exists())  # removed after QEMU exits
+        self.assertFalse(list(self.assets.glob('.lite-qemu-args*')))
 
     def test_hardware_accelerators_keep_their_arguments(self):
         for accel, expected in [('kvm', 'kvm'), ('hvf', 'hvf'),

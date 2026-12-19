@@ -83,6 +83,12 @@ See [QEMU launcher arguments](#qemu-launcher-arguments) for the full option
 list and [QEMU build options](qemu/README.md#build-qemu-assets) for initramfs
 compression and compatibility.
 
+With both files in `qemu/split/` present, the launcher boots a small initramfs,
+reads `/system` on demand from a read-only QCOW2 disk and uses VirtIO networking.
+Both layouts use the same writable `qemu/data.img`. Older bundles still boot with
+the standalone initramfs. Use `--layout legacy` if your QEMU lacks QCOW2 Zstd
+support. See [layout selection](qemu/README.md#layout-selection) before upgrading.
+
 Lite loads the local account cache before listening. `/status` reports the
 cached region without fetching a Web developer token. The first Web request
 can still wait for that token. Concurrent Web requests share the fetch, and
@@ -181,6 +187,7 @@ Pass `--device-info <string>` to override the entire string explicitly.
 | `--tb-size <MiB>` | `64` | TCG translation cache limit (1–4096); used only with software emulation |
 | `--smp <N>` | `2` | guest CPU count |
 | `--accel <accel>` | auto | force acceleration (`kvm`, `hvf`, `whpx`, `tcg`) |
+| `--layout <mode>` | auto | choose the guest layout (`auto`, `legacy`, `split`) |
 | `--qemu-bin <path>` | auto | QEMU binary path |
 
 Environment variables (fallbacks; command-line flags take precedence):
@@ -197,6 +204,7 @@ Environment variables (fallbacks; command-line flags take precedence):
 | `LITE_DNS` | — | fallback for `--dns`; forwarded by the QEMU launcher |
 | `LITE_CA_BUNDLE` | — | fallback for `--ca-bundle`; forwarded by the QEMU launcher (path inside guest) |
 | `LITE_QEMU_ACCEL` | auto | force acceleration |
+| `LITE_QEMU_LAYOUT` | auto | default for `--layout` |
 | `QEMU_BIN` | auto | QEMU binary path |
 
 ### QEMU memory use
@@ -267,6 +275,9 @@ When switching AMDL's locked wrapper input to this branch:
 - AMDL launches QEMU directly from its Go runtime. Apply the TCG cache limit to
   that launcher's `-accel` argument as well; changing `wrapper-lite-qemu` affects
   only this repository's launcher.
+- To adopt the split layout, AMDL must build and ship its own matching guest
+  images, configure the two VirtIO disks and NIC, and keep its agent's argument
+  transport and readiness checks in sync with its guest init.
 
 AMDL-side cleanup retries and download memory buffering are separate changes in
 the AMDL repository. In particular, its per-track `max-memory-limit` is not a
