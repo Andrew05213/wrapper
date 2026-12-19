@@ -58,6 +58,8 @@ static std::string g_ca_bundle;
 
 /* ---- Token state and background refresh ---- */
 static std::mutex g_tokens_mutex;
+// Only web callers serialize on this lock. Acquire it before g_tokens_mutex.
+static std::mutex g_web_mutex;
 static std::string g_web_dev_token;
 static std::chrono::steady_clock::time_point g_last_web_dev_attempt;
 static std::atomic<bool> g_refresh_stop{false};
@@ -198,25 +200,32 @@ static std::string read_login_token_file(const std::string& path, TokenStage sta
  * acquireWebPlaybackLicense (Apple returns HTTP 500), so it is only a
  * fallback when the scrape is unavailable. */
 static WebTokens get_web_tokens() {
-    std::lock_guard<std::mutex> lock(g_tokens_mutex);
+    std::lock_guard<std::mutex> web_lock(g_web_mutex);
+    std::unique_lock<std::mutex> lock(g_tokens_mutex);
     if (g_tokens.music_token.empty()) g_tokens.music_token = get_music_token();
     if (g_tokens.storefront_id.empty()) g_tokens.storefront_id = get_storefront();
     g_tokens.storefront_id = normalize_storefront_id(g_tokens.storefront_id);
     /* leave storefront empty when not logged in; do not invent "us" */
 
     auto now = std::chrono::steady_clock::now();
-    if (g_web_dev_token.empty()) {
-        /* retry the scrape at most every 60 s until it succeeds */
-        if (g_last_web_dev_attempt == std::chrono::steady_clock::time_point{} ||
-            now - g_last_web_dev_attempt > std::chrono::seconds(60)) {
-            g_last_web_dev_attempt = now;
-            g_web_dev_token = AppleApi::getDevToken();
+    if (g_tokens.music_token.empty()) return WebTokens{};
+
+    const auto interval = g_web_dev_token.empty() ? std::chrono::seconds(60) : std::chrono::hours(24);
+    if (g_last_web_dev_attempt == std::chrono::steady_clock::time_point{} ||
+        now - g_last_web_dev_attempt > interval) {
+        // Keep /status and native cache refresh independent of the two Web
+        // requests. Re-read the account snapshot after reacquiring the lock.
+        lock.unlock();
+        try {
+            std::string fresh = AppleApi::getDevToken();
+            if (!fresh.empty()) g_web_dev_token = std::move(fresh);
+        } catch (...) {
+            LOG_WARN("web_token_fetch_failed");
         }
-    } else if (now - g_last_web_dev_attempt > std::chrono::hours(24)) {
-        /* refresh the long-lived WebPlay token once a day (wrapper-manager) */
-        g_last_web_dev_attempt = now;
-        std::string fresh = AppleApi::getDevToken();
-        if (!fresh.empty()) g_web_dev_token = fresh;
+        g_last_web_dev_attempt = std::chrono::steady_clock::now();
+        LOG_DEBUG("web_token_fetch_ms=%lld", static_cast<long long>(
+            std::chrono::duration_cast<std::chrono::milliseconds>(g_last_web_dev_attempt - now).count()));
+        lock.lock();
     }
 
     WebTokens tokens;
@@ -391,6 +400,24 @@ static void handle_key(const httplib::Request& req, httplib::Response& res) {
         snprintf(tmp, sizeof(tmp), "0x%llx", (unsigned long long)rbp);
         cJSON_AddStringToObject(data, "rbp", tmp);
     }
+    res.set_content(json_success(data), "application/json");
+}
+
+static void handle_status(const httplib::Request&, httplib::Response& res) {
+    std::string storefront;
+    {
+        std::lock_guard<std::mutex> lock(g_tokens_mutex);
+        storefront = g_tokens.storefront_id;
+    }
+    cJSON* data = cJSON_CreateObject();
+    /* Regions this wrapper can serve.  Single-account for now, but the
+       array shape mirrors wrapper-manager's StatusData.regions and
+       prepares for future multi-wrapper aggregation. */
+    cJSON* regions = cJSON_CreateArray();
+    if (!storefront.empty()) {
+        cJSON_AddItemToArray(regions, cJSON_CreateString(storefront.c_str()));
+    }
+    cJSON_AddItemToObject(data, "regions", regions);
     res.set_content(json_success(data), "application/json");
 }
 
@@ -653,11 +680,13 @@ int main(int argc, char* argv[]) {
                 LOG_ERROR("auth_invalid_credentials");
                 return 1;
             }
-            set_verification_code_provider(+[](std::string& code) {
-                LOG_INFO("auth_verification_code_requested");
-                fflush(stdout);
-                return auth_input::read_code(stdin, code);
-            });
+            if (!g_code_from_file) {
+                set_verification_code_provider(+[](std::string& code) {
+                    LOG_INFO("auth_verification_code_requested");
+                    fflush(stdout);
+                    return auth_input::read_code(stdin, code);
+                });
+            }
         } else {
             auto colon = g_login_credentials.find(':');
             if (colon == std::string::npos) {
@@ -740,16 +769,22 @@ int main(int argc, char* argv[]) {
     sigaddset(&g_signal_set, SIGTERM);
     pthread_sigmask(SIG_BLOCK, &g_signal_set, nullptr);
 
+    const auto sdk_start = std::chrono::steady_clock::now();
     install_hooks();
     g_resolved_device_info = resolve_device_info(""); /* no username in service mode */
     set_device_info(g_resolved_device_info.c_str());
     g_reqCtx = init_ctx();
     setup_services();
+    const auto cache_start = std::chrono::steady_clock::now();
+    // Leave the Web token fetch to the first consumer. SDK initialization
+    // above can still depend on network availability.
     load_token_cache();
-    WebTokens initial_tokens = get_web_tokens();
-    if (!initial_tokens.valid()) {
-        LOG_WARN("missing music/dev token, run --login first");
-    }
+    if (g_tokens.music_token.empty()) LOG_WARN("missing music token, run --login first");
+    LOG_DEBUG("service_init sdk_ms=%lld cache_ms=%lld",
+              static_cast<long long>(std::chrono::duration_cast<std::chrono::milliseconds>(
+                  cache_start - sdk_start).count()),
+              static_cast<long long>(std::chrono::duration_cast<std::chrono::milliseconds>(
+                  std::chrono::steady_clock::now() - cache_start).count()));
 
     httplib::Server svr;
 
@@ -789,23 +824,7 @@ int main(int argc, char* argv[]) {
     svr.Get("/webplayback", handle_webplayback);
     svr.Post("/license", handle_license);
 
-    svr.Get("/status", [](const httplib::Request&, httplib::Response& res) {
-        std::string storefront;
-        {
-            std::lock_guard<std::mutex> lock(g_tokens_mutex);
-            storefront = g_tokens.storefront_id;
-        }
-        cJSON* data = cJSON_CreateObject();
-        /* Regions this wrapper can serve.  Single-account for now, but the
-           array shape mirrors wrapper-manager's StatusData.regions and
-           prepares for future multi-wrapper aggregation. */
-        cJSON* regions = cJSON_CreateArray();
-        if (!storefront.empty()) {
-            cJSON_AddItemToArray(regions, cJSON_CreateString(storefront.c_str()));
-        }
-        cJSON_AddItemToObject(data, "regions", regions);
-        res.set_content(json_success(data), "application/json");
-    });
+    svr.Get("/status", handle_status);
 
     svr.set_error_handler([](const httplib::Request&, httplib::Response& res) {
         if (res.status == 404)
@@ -824,9 +843,9 @@ int main(int argc, char* argv[]) {
     });
 
     g_refresh_stop.store(false);
+    g_svr = &svr;
     std::thread refresh_thread(token_refresh_worker);
     std::thread sig_thread(signal_worker);
-    g_svr = &svr;
 
     LOG_INFO("wrapper-lite listening on %s:%d", g_host.c_str(), g_port);
     svr.listen(g_host.c_str(), g_port);

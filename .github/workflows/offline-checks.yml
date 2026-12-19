@@ -22,7 +22,7 @@ jobs:
       - name: Install build and offline test tools
         run: |
           sudo apt-get update
-          sudo apt-get install -y build-essential cmake git unzip python3 openssl libcurl4-openssl-dev busybox-static cpio qemu-system-x86 linux-image-generic
+          sudo apt-get install -y build-essential cmake git unzip python3 jq lz4 zstd openssl libcurl4-openssl-dev busybox-static cpio qemu-system-x86 linux-image-generic
 
       - name: Download and verify Android NDK r23b
         run: |
@@ -55,6 +55,7 @@ jobs:
           sudo cp "$kernel" /tmp/abi-test-kernel
           sudo chmod 644 /tmp/abi-test-kernel
           python3 tests/run_guest_checks.py --kernel /tmp/abi-test-kernel \
+            --kernel-config "/boot/config-${kernel##*/vmlinuz-}" --check-service \
             --auth-binary /tmp/auth-library-abi --ownership-binary /tmp/library-abi
 
       - name: Retain guest diagnostics

@@ -6,7 +6,8 @@ After configuring the normal CMake build, run all host checks:
 bash tests/run_checks.sh
 ```
 
-The checks need a host C++ compiler, Python, OpenSSL and host libcurl. They cover
+The checks need a host C++ compiler, Python, OpenSSL, host libcurl, jq, gzip,
+lz4 and zstd. They cover
 4,096 native context lifetimes, key changes, independent active owners, cache
 detachment, exceptions, the 32-stream capacity and idle recovery; bounded binary
 token data; long-password 2FA input; actual HTTP status/body-size options; and
@@ -96,13 +97,19 @@ above and run:
 
 ```bash
 python3 tests/run_guest_checks.py --kernel /path/to/vmlinuz \
-  --auth-binary /tmp/wrapper-auth-library-abi --ownership-binary /tmp/library-abi
+  --auth-binary /tmp/wrapper-auth-library-abi --ownership-binary /tmp/library-abi \
+  --kernel-config /path/to/matching-config --check-service
 ```
 
 The runner needs static BusyBox (`--busybox` overrides `/bin/busybox`), cpio and
 QEMU (`--qemu` / `--firmware-dir` are optional overrides). It creates a fresh
-initramfs, excludes local account data, disables networking and persistent
+initramfs, excludes local account data, disables external networking and persistent
 disks, and fails on a fixture error, timeout or private sentinel in debug logs.
+The optional kernel config enables the same compression selection as the
+production build. `--check-service` boots the built Lite binary with a synthetic
+cache, checks the exact `/status` response over guest loopback, and requires
+clean shutdown without a Web fetch. The host fixture stalls a Web request to
+check concurrent status reads, token replacement, retry timing and fallback.
 `offline-checks.yml` runs this plus host regressions on work/lite pushes and PRs;
 guest logs are uploaded even on failure.
 

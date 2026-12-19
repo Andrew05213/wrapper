@@ -21,6 +21,8 @@ alignas(void*) static char message[144] = {};
 static bool bad_storefront = false, throw_developer = false;
 static int developer_failures = 0, storefront_calls = 0, developer_calls = 0, music_calls = 0;
 static bool bad_music = false;
+static int reject_music_once = 0, rotate_developer_at = 0, throw_developer_at = 0;
+static bool fresh_assertion = false;
 static const char* secret_developer = "SENTINEL_DEVELOPER";
 static const char* secret_music = "SENTINEL_MUSIC";
 static const char* secret_cached = "SENTINEL_CACHED";
@@ -61,6 +63,7 @@ extern "C" void _ZN13mediaplatform11HTTPMessage9setHeaderERKNSt6__ndk112basic_st
     void*, union std_string*, union std_string*) {}
 extern "C" void _ZN13mediaplatform11HTTPMessage11setBodyDataEPcm(void*, char* body, u_long) {
     assert(strstr(body, secret_developer));
+    fresh_assertion = strstr(body, "SENTINEL_DEVELOPER_NEW") != nullptr;
 }
 extern "C" void* _ZN17storeservicescore10URLRequestC2ERKNSt6__ndk110shared_ptrIN13mediaplatform11HTTPMessageEEERKNS2_INS_14RequestContextEEE(
     void* p, struct shared_ptr* source, struct shared_ptr*) {
@@ -76,7 +79,8 @@ extern "C" void* _ZN17storeservicescore10URLRequest3runEv(void* p) {
     error.obj = nullptr;
     if (is_dev) {
         ++developer_calls;
-        if (throw_developer) throw std::runtime_error("SENTINEL_EXCEPTION");
+        if (throw_developer || developer_calls == throw_developer_at)
+            throw std::runtime_error("SENTINEL_EXCEPTION");
         if (developer_failures > 0) {
             --developer_failures;
             status = 503;
@@ -84,11 +88,17 @@ extern "C" void* _ZN17storeservicescore10URLRequest3runEv(void* p) {
         }
     } else {
         ++music_calls;
+        if (reject_music_once) {
+            status = reject_music_once;
+            reject_music_once = 0;
+            error.obj = &error;
+        }
     }
     if (error.obj || (!is_dev && bad_music)) {
         response_body = R"({"error":"SENTINEL_RESPONSE","url":"https://fixture.invalid/SENTINEL_URL","cookie":"SENTINEL_COOKIE","authorization":"SENTINEL_HEADER","account":"SENTINEL_ACCOUNT","password":"SENTINEL_PASSWORD","code":"SENTINEL_CODE"})";
     } else {
-        response_body = is_dev ? std::string("{\"token\":\"") + secret_developer + "\"}" :
+        const char* token = developer_calls == rotate_developer_at ? "SENTINEL_DEVELOPER_NEW" : secret_developer;
+        response_body = is_dev ? std::string("{\"token\":\"") + token + "\"}" :
                                  std::string("{\"music_token\":\"") + secret_music + "\"}";
     }
     data = {response_body.data(), response_body.size()};
@@ -172,6 +182,27 @@ static void check_login_token_diagnostics() {
     assert(music == secret_cached);
     bad_music = false;
 
+    // A single 401 can recover before cache fallback, with the new assertion.
+    int before_music = music_calls;
+    rotate_developer_at = developer_calls + 2;
+    reject_music_once = 401;
+    assert(refresh_tokens_impl(sf, dev, music, 1));
+    assert(developer_calls == rotate_developer_at && music_calls == before_music + 2);
+    assert(fresh_assertion && music == secret_music && dev == "SENTINEL_DEVELOPER_NEW");
+    assert(read_token_file(dev_file) == dev);
+    // No additional POST with an identical assertion, no extra fetch on 403
+    // or later attempts. An SDK exception during recovery still allows fallback.
+    for (int scenario = 0; scenario < 4; ++scenario) {
+        assert(replace_token_cache_file(music_file, secret_cached, strlen(secret_cached)) == TokenFileResult::Ok);
+        const int before_dev = developer_calls;
+        before_music = music_calls;
+        reject_music_once = scenario == 1 ? 403 : 401;
+        if (scenario == 3) throw_developer_at = developer_calls + 2;
+        assert(refresh_tokens_impl(sf, dev, music, scenario == 2 ? 2 : 1));
+        assert(music == secret_cached && music_calls == before_music + 1);
+        assert(developer_calls == before_dev + ((scenario == 0 || scenario == 3) ? 2 : 1));
+    }
+
     // Raw writes remain nonterminal. The JSON cache reports terminal write and replace failures.
     assert(mkdir((dev_file + ".tmp").c_str(), 0700) == 0);
     assert(remove(sf_file.c_str()) == 0 && mkdir(sf_file.c_str(), 0700) == 0);
@@ -231,6 +262,8 @@ static void check_login_token_diagnostics() {
     expect("developer_token", "developer_token_fetch_failed", 1, false, 503);
     expect("developer_token", "developer_token_fetch_failed", 1, false); // exception, no observed status
     expect("music_user_token", "music_user_token_fetch_failed", 1, false, 200);
+    expect("music_user_token", "music_user_token_fetch_failed", 1, false, 401);
+    expect("refresh", "retry_succeeded", 1, false);
     expect("music_token_fallback", "cache_read_failed", 1, false);
     expect("music_token_fallback", "cache_read_failed", 5, false);
     expect("music_token_fallback", "cache_invalid", 2, false);

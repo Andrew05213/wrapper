@@ -20,9 +20,31 @@ qemu/
 ## Build QEMU assets
 
 ```bash
+sudo apt-get install cpio lz4 zstd xz-utils e2fsprogs
 apt-get download busybox-static
 ./qemu/build.sh
 ```
+
+Build Lite first. The default `INITRAMFS_COMPRESSOR=auto` selects the first
+available encoder supported by the **guest** kernel, in this order.
+
+| Encoder | Required config | Build settings |
+|---|---|---|
+| LZ4 | `CONFIG_RD_LZ4=y` | `lz4 -l -9` (legacy stream) |
+| Zstd | `CONFIG_RD_ZSTD=y` | `zstd -3` |
+| gzip | `CONFIG_RD_GZIP=y` | `gzip -n -9` |
+
+The script looks for `config-<version>` beside `vmlinuz-<version>`. When the
+config is unavailable, auto keeps gzip. For a custom kernel, set `KERNEL_SRC`,
+`KERNEL_CONFIG` and the matching `MODULES_DIR` (the directory containing
+`kernel/` and `modules.builtin`). Never mix modules from different kernels.
+
+Use `INITRAMFS_COMPRESSOR=zstd ./qemu/build.sh` for a smaller image, or
+`INITRAMFS_COMPRESSOR=gzip ./qemu/build.sh` for tools expecting gzip. An
+explicit choice requires the encoder and must match the config when present.
+All modes keep the launcher path `qemu/lite-initramfs.cpio.gz`. Linux detects
+the format from the bytes. Standard LZ4 frames cannot replace the legacy stream.
+Hosts running an already built bundle need no encoder.
 
 ## Build launcher
 

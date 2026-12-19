@@ -80,7 +80,16 @@ libraries are bundled, in `qemu/lib/` (`qemu/bin/` on Android, where the Termux
 packages place them next to the binary).
 
 See [QEMU launcher arguments](#qemu-launcher-arguments) for the full option
-list.
+list and [QEMU build options](qemu/README.md#build-qemu-assets) for initramfs
+compression and compatibility.
+
+Lite loads the local account cache before listening. `/status` reports the
+cached region without fetching a Web developer token. The first Web request
+can still wait for that token. Concurrent Web requests share the fetch, and
+status reads can proceed while it runs. SDK initialization may still wait on
+DNS. With `--debug`, `service_init` reports SDK and local cache times in
+milliseconds. `web_token_fetch_ms` measures a separate on-demand fetch.
+These timings exclude QEMU and kernel boot.
 
 ## Docker
 
@@ -88,9 +97,15 @@ list.
 docker build -t wrapper-lite:local .
 docker run --privileged -p 12340:12340 \
   -v ./rootfs/data:/app/rootfs/data \
-  -e USERNAME=... -e PASSWORD=... \
+  -e USERNAME -e PASSWORD \
   wrapper-lite:local
 ```
+
+For the first login, supply `USERNAME` and `PASSWORD` through the host
+environment. The entrypoint passes credentials as JSON over stdin. If a code
+is requested, put it in the mounted `data/2fa.txt`. Once
+`data/mpl_db/kvs.sqlitedb` exists, omit both variables. Docker administrators
+can still inspect the container's original environment.
 
 ## HTTP API
 

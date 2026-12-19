@@ -282,7 +282,11 @@ Here the HTTP request returned a response without a usable new token. The child
 used the existing token and the parent still had to read back and save the cache.
 A missing or unreadable fallback reports `cache_read_failed`, while unusable
 contents report `cache_invalid`. Those failures can be followed by a retry.
-`retry_succeeded` describes the child refresh, and `retry_exhausted` reports
+On an actual HTTP 401 from the first Music User Token request, Lite fetches
+the developer token once more before cache fallback. It retries that request
+only if the assertion changed. Both calls keep `attempt=1`. A 403, an empty
+HTTP 200 result or a missing status does not trigger this extra fetch.
+`retry_succeeded` includes this recovery, and `retry_exhausted` reports
 that all five attempts failed. Raw file write failures are reported at the
 point of failure. The parent still decides whether the resulting files are
 usable. Use the original terminal event or process exit to decide final outcome.
@@ -333,7 +337,9 @@ Return a fresh six-digit code, or false to cancel. The provider must not modify
   JSON for passwords containing line breaks; CRLF argument files are not the
   transport format.
 * `--login-stdin` reads a JSON line with `appleEmail` and `applePassword`, and
-  subsequent `{"code":"123456"}` lines on code challenges. JSON is decoded
+  subsequent `{"code":"123456"}` lines on code challenges. Combining it with
+  `--code-from-file` keeps credentials on stdin and reads codes from
+  `<base-dir>/2fa.txt`, as used by Docker. JSON is decoded
   once. Limits are 512 UTF-8 bytes for the account, 4096 for the password and
   32768 for the JSON record. Truncated records, duplicate fields, escaped NUL
   and trailing data are rejected. This generic transport accepts only those

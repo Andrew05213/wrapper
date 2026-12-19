@@ -22,6 +22,9 @@ RUN mkdir -p build     && cmake -S /app -B /app/build -DCMAKE_BUILD_TYPE=Release
 
 FROM --platform=${RUNTIME_PLATFORM} debian:13.2
 
+RUN apt-get update && apt-get install -y --no-install-recommends jq \
+    && rm -rf /var/lib/apt/lists/*
+
 WORKDIR /app
 COPY --from=build /app/wrapper-lite-rootless /app/wrapper-lite-rootless
 COPY --from=build /app/rootfs /app/rootfs

@@ -31,22 +31,35 @@ fi
 KERNEL_VER="$(basename "$KERNEL_SRC_PATH" | sed 's/^vmlinuz-//')"
 echo "[build] kernel: ${KERNEL_SRC_PATH} (${KERNEL_VER})"
 
+KERNEL_CONFIG="${KERNEL_CONFIG:-$(dirname "$KERNEL_SRC_PATH")/config-${KERNEL_VER}}"
+MODULES_DIR="${MODULES_DIR:-/lib/modules/${KERNEL_VER}}"
 REQUIRED_MODS=(qemu_fw_cfg virtio virtio_ring virtio_pci_modern_dev virtio_pci_legacy_dev virtio_pci virtio_blk crc16 crc32c_generic jbd2 mbcache ext4 e1000)
-NEED_MODULES=0
-for m in "${REQUIRED_MODS[@]}"; do
-    if ! find "/lib/modules/${KERNEL_VER}/kernel" -name "${m}.ko" 2>/dev/null | grep -q .; then
-        NEED_MODULES=1
-        break
-    fi
-done
-if [[ "$NEED_MODULES" == "1" ]]; then
-    echo "[build] some modules for ${KERNEL_VER} are missing, installing..."
-    sudo apt-get update || true
-    sudo apt-get install -y "linux-modules-${KERNEL_VER}" "linux-modules-extra-${KERNEL_VER}" || true
+find_module() {
+    find "$MODULES_DIR/kernel" \
+        \( -name "$1.ko" -o -name "$1.ko.xz" -o -name "$1.ko.zst" -o -name "$1.ko.gz" \) \
+        -print -quit 2>/dev/null || true
+}
+builtin_module() {
+    grep -Fq "/$1.ko" "$MODULES_DIR/modules.builtin" 2>/dev/null
+}
+if [[ "$MODULES_DIR" == "/lib/modules/${KERNEL_VER}" ]]; then
+    for m in "${REQUIRED_MODS[@]}"; do
+        if ! builtin_module "$m" && [[ -z "$(find_module "$m")" ]]; then
+            echo "[build] some modules for ${KERNEL_VER} are missing, installing..."
+            sudo apt-get update || true
+            sudo apt-get install -y "linux-modules-${KERNEL_VER}" "linux-modules-extra-${KERNEL_VER}" || true
+            break
+        fi
+    done
 fi
 
 echo "[build] extracting busybox..."
 dpkg-deb -x "$BUSYBOX_DEB" "$STAGE"
+# Debian's merged /usr package no longer supplies /bin/busybox.
+if [[ ! -x "$STAGE/bin/busybox" ]]; then
+    mkdir -p "$STAGE/bin"
+    mv "$STAGE/usr/bin/busybox" "$STAGE/bin/busybox"
+fi
 
 echo "[build] copying rootfs (this may take a moment)..."
 (cd "$ROOTFS_DIR" && tar --exclude=./dev --exclude=./proc --exclude=./data -cf - .) | (cd "$STAGE" && tar -xf -)
@@ -63,36 +76,29 @@ if [[ -n "${SSL_CERT_FILE:-}" || ! -s "$STAGE/system/etc/security/cacert.pem" ]]
 fi
 
 echo "[build] copying kernel modules..."
-E1000_KO="/lib/modules/${KERNEL_VER}/kernel/drivers/net/ethernet/intel/e1000/e1000.ko"
-if [[ -f "$E1000_KO" ]]; then
-    cp -f "$E1000_KO" "$STAGE/e1000.ko"
-else
-    echo "[build] WARNING: ${E1000_KO} not found; guest networking may not work" >&2
-fi
-
-for mod in qemu_fw_cfg virtio virtio_ring virtio_pci_modern_dev virtio_pci_legacy_dev virtio_pci virtio_blk crc16 crc32c_generic jbd2 mbcache ext4; do
-    MOD_SRC="$(find "/lib/modules/${KERNEL_VER}/kernel" -name "${mod}.ko" 2>/dev/null | head -1 || true)"
-    if [[ -z "$MOD_SRC" || ! -f "$MOD_SRC" ]]; then
-        MOD_SRC="$(find /lib/modules -name "${mod}.ko" 2>/dev/null | head -1 || true)"
-    fi
-    if [[ -n "$MOD_SRC" && -f "$MOD_SRC" ]]; then
-        cp -f "$MOD_SRC" "$STAGE/${mod}.ko"
-    elif grep -q "/${mod}.ko" "/lib/modules/${KERNEL_VER}/modules.builtin" 2>/dev/null; then
-        echo "[build] ${mod}.ko is built-in, skipping"
-    else
-        echo "[build] WARNING: ${mod}.ko not found" >&2
-    fi
+# Only use modules from the target kernel. BusyBox insmod expects plain .ko.
+for mod in "${REQUIRED_MODS[@]}" libcrc32c; do
+    if builtin_module "$mod"; then continue; fi
+    src="$(find_module "$mod")"
+    dst="$STAGE/$mod.ko"
+    case "$src" in
+        *.ko) cp "$src" "$dst" ;;
+        *.xz) xz -dc "$src" > "$dst" ;;
+        *.zst) zstd -dcq "$src" > "$dst" ;;
+        *.gz) gzip -dc "$src" > "$dst" ;;
+        '') echo "[build] WARNING: ${mod}.ko not found" >&2 ;;
+    esac
 done
 
 echo "[build] packaging initramfs..."
-INITRAMFS_COMPRESSOR="${INITRAMFS_COMPRESSOR:-gzip}"
-if [[ "$INITRAMFS_COMPRESSOR" == "lz4" ]] && python3 -c 'import lz4.frame' >/dev/null 2>&1; then
-    (cd "$STAGE" && find . | cpio -o -H newc --quiet | python3 -c 'import sys,lz4.frame; sys.stdout.buffer.write(lz4.frame.compress(sys.stdin.buffer.read()))' > "$OUT_FILE")
-elif [[ "$INITRAMFS_COMPRESSOR" == "zstd" ]] && command -v zstd >/dev/null 2>&1; then
-    (cd "$STAGE" && find . | cpio -o -H newc --quiet | zstd -3 -q > "$OUT_FILE")
-else
-    (cd "$STAGE" && find . | cpio -o -H newc --quiet | gzip -9 > "$OUT_FILE")
-fi
+# Keep the launcher filename for all codecs. Never replace a working image
+# with the partial output of a failed compressor.
+archive="$(mktemp "${OUT_FILE}.XXXXXX")"
+trap 'rm -rf "$STAGE"; rm -f "$archive"' EXIT
+(cd "$STAGE" && find . -print0 | cpio --null -o -H newc --quiet) |
+    bash "${OUT_DIR}/compress-initramfs.sh" "$KERNEL_CONFIG" > "$archive"
+chmod 0644 "$archive"
+mv -f "$archive" "$OUT_FILE"
 
 if [[ -r "$KERNEL_SRC_PATH" ]]; then
     cp -f "$KERNEL_SRC_PATH" "$KERNEL_FILE"
