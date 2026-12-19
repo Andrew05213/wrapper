@@ -7,6 +7,7 @@
 #include <sstream>
 #include <algorithm>
 #include <utility>
+#include <sys/stat.h>
 
 #ifdef _WIN32
 #include <windows.h>
@@ -17,7 +18,6 @@
 #include <unistd.h>
 #include <sys/types.h>
 #include <sys/wait.h>
-#include <sys/stat.h>
 #include <limits.h>
 #endif
 #ifdef __APPLE__
@@ -35,6 +35,9 @@ static std::string g_smp = "2";
 static std::string g_tbSize = "64";
 static std::string g_forcedAccel;
 static std::string g_qemuBin;
+static bool g_splitLayout = false;
+static const char kSplitInitrd[] = "/split/initramfs.cpio.gz";
+static const char kSystemDisk[] = "/split/system.qcow2";
 
 static std::string getEnv(const char* name, const std::string& def) {
     const char* v = std::getenv(name);
@@ -44,6 +47,27 @@ static std::string getEnv(const char* name, const std::string& def) {
 static bool fileExists(const std::string& path) {
     std::ifstream f(path, std::ios::binary);
     return f.good();
+}
+
+static bool nonemptyFile(const std::string& path) {
+#ifdef _WIN32
+    struct _stat64 st;
+    return _stat64(path.c_str(), &st) == 0 &&
+           (st.st_mode & _S_IFMT) == _S_IFREG && st.st_size > 0;
+#else
+    struct stat st;
+    return stat(path.c_str(), &st) == 0 && S_ISREG(st.st_mode) && st.st_size > 0;
+#endif
+}
+
+// Inside a comma-separated QEMU option, a literal comma is doubled.
+static std::string optionPath(const std::string& path) {
+    std::string out;
+    for (char c : path) {
+        if (c == ',') out += ',';
+        out += c;
+    }
+    return out;
 }
 
 static std::string executableDir() {
@@ -220,9 +244,33 @@ static int spawnAndWait(const std::vector<std::string>& args) {
 #endif
 }
 
-static void writeArgsFile(const std::string& path, const std::vector<std::string>& liteArgs) {
-    std::ofstream f(path, std::ios::out | std::ios::binary);
-    for (const auto& a : liteArgs) f << a << "\n";
+static bool writeArgsFile(std::string& path, const std::vector<std::string>& liteArgs) {
+    // fw_cfg reads the file when QEMU starts. Keep concurrent launches apart.
+#ifdef _WIN32
+    path += "." + std::to_string(getpid());
+    std::FILE* f = std::fopen(path.c_str(), "wb");
+    if (!f) return false;
+#else
+    path += ".XXXXXX";
+    int fd = mkstemp(&path[0]);  // exclusive, owner-only
+    if (fd < 0) return false;
+    std::FILE* f = fdopen(fd, "wb");
+    if (!f) {
+        close(fd);
+        std::remove(path.c_str());
+        return false;
+    }
+#endif
+    for (const auto& a : liteArgs) {
+        if (std::fwrite(a.data(), 1, a.size(), f) != a.size() || std::fputc('\n', f) == EOF) {
+            std::fclose(f);
+            std::remove(path.c_str());
+            return false;
+        }
+    }
+    if (std::fclose(f) == 0) return true;
+    std::remove(path.c_str());
+    return false;
 }
 
 
@@ -318,9 +366,11 @@ static std::vector<std::string> buildQemuArgs(const std::string& qemuBin,
     args.push_back("-kernel");
     args.push_back(dir + "/vmlinuz-lite-qemu");
     args.push_back("-initrd");
-    args.push_back(dir + "/lite-initramfs.cpio.gz");
+    args.push_back(dir + (g_splitLayout ? kSplitInitrd : "/lite-initramfs.cpio.gz"));
     std::string appendStr = "console=ttyS0 quiet net.ifnames=0 biosdevname=0";
-    {
+    // Only old guests may need the kernel command-line fallback. Split images
+    // always include fw_cfg, so keep guest arguments off QEMU's command line.
+    if (!g_splitLayout) {
         std::ifstream af(argsFile, std::ios::binary);
         std::ostringstream oss;
         oss << af.rdbuf();
@@ -337,14 +387,26 @@ static std::vector<std::string> buildQemuArgs(const std::string& qemuBin,
     args.push_back("stdio");
     args.push_back("-no-reboot");
     args.push_back("-nic");
-    args.push_back("user,model=e1000,hostfwd=tcp:" + g_host + ":" + g_hostPort + "-:" + g_guestPort);
+    const std::string model = g_splitLayout ? "virtio-net-pci" : "e1000";
+    args.push_back("user,model=" + model + ",hostfwd=tcp:" + g_host + ":" + g_hostPort + "-:" + g_guestPort);
+    const std::string data = "file=" + optionPath(dir) + "/data.img,format=raw,if=";
     args.push_back("-drive");
-    args.push_back("file=" + dir + "/data.img,format=raw,if=virtio");
-    std::ifstream af(argsFile);
-    if (af.peek() != std::ifstream::traits_type::eof()) {
-        args.push_back("-fw_cfg");
-        args.push_back("name=lite_args,file=" + argsFile);
+    if (g_splitLayout) {
+        // The guest identifies the two volumes by serial, independent of probe order.
+        args.push_back(data + "none,id=lite_data");
+        args.push_back("-device");
+        args.push_back("virtio-blk-pci,drive=lite_data,serial=lite-data");
+        args.push_back("-drive");
+        args.push_back("file=" + optionPath(dir) + kSystemDisk +
+                       ",format=qcow2,if=none,id=lite_system,readonly=on");
+        args.push_back("-device");
+        args.push_back("virtio-blk-pci,drive=lite_system,serial=lite-system");
+    } else {
+        args.push_back(data + "virtio");
     }
+    args.push_back("-fw_cfg");
+    const std::string name = g_splitLayout ? "opt/lite_args" : "lite_args";
+    args.push_back("name=" + name + ",file=" + optionPath(argsFile));
     return args;
 }
 
@@ -368,13 +430,15 @@ int main(int argc, char** argv) {
     g_tbSize = getEnv("LITE_QEMU_TB_SIZE", "64");
     g_forcedAccel = getEnv("LITE_QEMU_ACCEL", "");
     g_qemuBin = getEnv("QEMU_BIN", "");
+    std::string layout = getEnv("LITE_QEMU_LAYOUT", "auto");
 
     std::vector<std::string> liteArgs;
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
         bool wantsValue = (a == "--host" || a == "--host-port" || a == "--guest-port" ||
                            a == "--guest-host" || a == "--memory" || a == "--smp" ||
-                           a == "--accel" || a == "--qemu-bin" || a == "--tb-size");
+                           a == "--accel" || a == "--qemu-bin" || a == "--tb-size" ||
+                           a == "--layout");
         if (wantsValue && i + 1 == argc) {
             std::fprintf(stderr, "[run] %s requires a value\n", a.c_str());
             return 1;
@@ -390,6 +454,7 @@ int main(int argc, char** argv) {
             else if (a == "--tb-size") g_tbSize = v;
             else if (a == "--accel") g_forcedAccel = v;
             else if (a == "--qemu-bin") g_qemuBin = v;
+            else if (a == "--layout") layout = v;
         } else {
             liteArgs.push_back(a);
         }
@@ -421,6 +486,20 @@ int main(int argc, char** argv) {
     if (dir.empty()) dir = ".";
     std::string assetDir = dir + "/qemu";
 
+    // Resolve once, before writing guest arguments or starting any QEMU process.
+    // An accelerator retry must use the same layout, even if assets change.
+    if (layout != "auto" && layout != "legacy" && layout != "split") {
+        std::fprintf(stderr, "[run] --layout / LITE_QEMU_LAYOUT must be auto, legacy or split\n");
+        return 1;
+    }
+    g_splitLayout = layout != "legacy" && nonemptyFile(assetDir + kSplitInitrd) &&
+                    nonemptyFile(assetDir + kSystemDisk);
+    if (layout == "split" && !g_splitLayout) {
+        std::fprintf(stderr, "[run] split requires both qemu%s and qemu%s\n", kSplitInitrd, kSystemDisk);
+        return 1;
+    }
+    std::fprintf(stderr, "[run] layout=%s\n", g_splitLayout ? "split" : "legacy");
+
     std::string qemuBin = locateQemu(assetDir);
 
     /* Never start a bundle that would die inside the dynamic loader: say why
@@ -451,7 +530,10 @@ int main(int argc, char** argv) {
         guestArgs.push_back("--base-dir"); guestArgs.push_back("/data");
         guestArgs.push_back("--host");     guestArgs.push_back(g_guestHost);
         guestArgs.push_back("--port");     guestArgs.push_back(g_guestPort);
-        writeArgsFile(argsFile, guestArgs);
+        if (!writeArgsFile(argsFile, guestArgs)) {
+            std::fprintf(stderr, "[run] cannot write guest arguments\n");
+            return 1;
+        }
     }
 
     std::string accel = g_forcedAccel.empty() ? autoAccel() : g_forcedAccel;
