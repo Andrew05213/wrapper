@@ -164,16 +164,30 @@ jobs:
       - name: Install native ARM64 QEMU
         shell: pwsh
         run: |
-          winget install --id SoftwareFreedomConservancy.QEMU --exact --silent --accept-source-agreements --accept-package-agreements
+          $installer = Join-Path $env:RUNNER_TEMP 'qemu-arm-setup-20261218.exe'
+          $url = 'https://qemu.weilnetz.de/aarch64/2026/qemu-arm-setup-20261218.exe'
+          $expected = '99186d68e96f8924fcab15f33695ba87e2fa3eee0b4e9f9cf1be8e89b81650dfb823aad302e3764e606d490b5a3e2802b8290ca6825c46845b50a9f054b967da'
+          & curl.exe --fail --location --retry 3 --output $installer $url
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $q = Get-ChildItem 'C:\Program Files\qemu' -Filter 'qemu-system-aarch64.exe' -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
-          if (-not $q) {
-            $cmd = Get-Command qemu-system-aarch64.exe -ErrorAction SilentlyContinue
-            if ($cmd) { $q = Get-Item $cmd.Source }
+          $actual = (Get-FileHash -Algorithm SHA512 -Path $installer).Hash.ToLowerInvariant()
+          if ($actual -ne $expected) { Write-Error "QEMU installer checksum mismatch: $actual"; exit 1 }
+          $p = Start-Process -FilePath $installer -ArgumentList '/S' -Wait -PassThru
+          if ($p.ExitCode -ne 0) { Write-Error "QEMU installer failed: $($p.ExitCode)"; exit 1 }
+          $q = Join-Path $env:ProgramFiles 'qemu\qemu-system-aarch64.exe'
+          if (-not (Test-Path $q)) {
+            $uninstall = @(
+              'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*',
+              'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*'
+            )
+            foreach ($entry in (Get-ItemProperty $uninstall -ErrorAction SilentlyContinue |
+                                Where-Object { $_.DisplayName -like 'QEMU*' })) {
+              $candidate = Join-Path $entry.InstallLocation 'qemu-system-aarch64.exe'
+              if (Test-Path $candidate) { $q = $candidate; break }
+            }
           }
-          if (-not $q) { Write-Error 'qemu-system-aarch64.exe was not installed'; exit 1 }
-          $q.DirectoryName | Out-File -Append -Encoding utf8 $env:GITHUB_PATH
-          & $q.FullName --version
+          if (-not (Test-Path $q)) { Write-Error 'qemu-system-aarch64.exe was not installed'; exit 1 }
+          Split-Path $q | Out-File -Append -Encoding utf8 $env:GITHUB_PATH
+          & $q --version
 
       - name: Bundle native ARM64 QEMU beside the guest assets
         shell: pwsh
