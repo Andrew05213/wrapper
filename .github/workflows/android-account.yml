@@ -1,0 +1,70 @@
+name: android-account
+
+on:
+  push:
+    branches: [work]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  android:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v7
+      - name: Verify account source checksums
+        run: sha256sum -c android-account/SHA256SUMS
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Install Android build tools
+        run: |
+          sdkmanager 'ndk;27.2.12479018' 'cmake;3.22.1' 'build-tools;35.0.0' 'platforms;android-34'
+
+      - name: Build both Release ABIs and check ELF and APK alignment
+        run: bash android-account/tests/build-apk.sh
+
+      - name: Prepare a disposable Android 14 x86_64 emulator
+        run: |
+          image='system-images;android-34;default;x86_64'
+          sdkmanager 'platform-tools' 'emulator' "$image"
+          echo no | avdmanager create avd --name account --package "$image"
+          sudo chown "$(id -u)" /dev/kvm
+          test -w /dev/kvm
+
+      - name: Run offline account checks as an Android app
+        run: |
+          "$ANDROID_HOME/emulator/emulator" -avd account -accel on -no-window -no-audio \
+            -no-snapshot -no-boot-anim -gpu swiftshader_indirect -cores 2 -memory 2048 \
+            > "$RUNNER_TEMP/emulator.log" 2>&1 &
+          pid=$!
+          trap 'kill "$pid" 2>/dev/null || true' EXIT
+          timeout 180 adb wait-for-device
+          for attempt in {1..120}; do
+            kill -0 "$pid"
+            if [[ "$(adb shell getprop sys.boot_completed | tr -d '\r')" == 1 ]]; then
+              bash android-account/tests/run-apk.sh
+              exit 0
+            fi
+            sleep 2
+          done
+          echo 'Android boot timed out' >&2
+          exit 1
+
+  windows-launcher:
+    runs-on: windows-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - name: Build the existing Windows launcher and check argument validation
+        shell: bash
+        run: |
+          g++ -std=c++11 -O2 -static -o wrapper-lite-qemu.exe wrapper-lite-qemu.cpp
+          rc=0
+          ./wrapper-lite-qemu.exe --layout invalid || rc=$?
+          test "$rc" -eq 1
