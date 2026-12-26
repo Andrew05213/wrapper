@@ -35,28 +35,39 @@ jobs:
       - name: Prepare a disposable Android 14 x86_64 emulator
         run: |
           image='system-images;android-34;default;x86_64'
+          sudo apt-get update -qq
+          sudo apt-get install -y libpulse0 libgl1 libxkbcommon0 libnss3
           sdkmanager 'platform-tools' 'emulator' "$image"
+          export ANDROID_AVD_HOME="$RUNNER_TEMP/avd"
+          mkdir -p "$ANDROID_AVD_HOME"
+          echo "ANDROID_AVD_HOME=$ANDROID_AVD_HOME" >> "$GITHUB_ENV"
           echo no | avdmanager create avd --name account --package "$image"
           sudo chown "$(id -u)" /dev/kvm
           test -w /dev/kvm
 
       - name: Run offline account checks as an Android app
         run: |
-          "$ANDROID_HOME/emulator/emulator" -avd account -accel on -no-window -no-audio \
-            -no-snapshot -no-boot-anim -gpu swiftshader_indirect -cores 2 -memory 2048 \
+          adb start-server
+          "$ANDROID_HOME/emulator/emulator" -accel-check
+          "$ANDROID_HOME/emulator/emulator" -avd account -accel on -no-window -noaudio \
+            -no-snapshot -no-boot-anim -gpu swiftshader -memory 2048 -no-metrics \
             > "$RUNNER_TEMP/emulator.log" 2>&1 &
           pid=$!
           trap 'kill "$pid" 2>/dev/null || true' EXIT
-          timeout 180 adb wait-for-device
           for attempt in {1..120}; do
-            kill -0 "$pid"
-            if [[ "$(adb shell getprop sys.boot_completed | tr -d '\r')" == 1 ]]; then
+            if ! kill -0 "$pid" 2>/dev/null; then
+              echo 'Emulator exited before installing the test APK'
+              tail -30 "$RUNNER_TEMP/emulator.log"
+              exit 1
+            fi
+            if [[ "$(timeout 5 adb shell getprop sys.boot_completed 2>/dev/null | tr -d '\r')" == 1 ]]; then
               bash android-account/tests/run-apk.sh
               exit 0
             fi
             sleep 2
           done
           echo 'Android boot timed out' >&2
+          tail -30 "$RUNNER_TEMP/emulator.log"
           exit 1
 
   windows-launcher:
