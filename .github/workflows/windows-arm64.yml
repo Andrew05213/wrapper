@@ -1,0 +1,203 @@
+name: windows-arm64
+
+on:
+  push:
+    branches: [windows-arm64]
+  pull_request:
+    branches: [work]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  guest:
+    name: ARM64 guest (Linux TCG, both layouts)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install build and guest tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential cmake cpio e2fsprogs kmod qemu-system-arm qemu-utils unzip zstd lz4
+
+      - name: Download pinned guest inputs
+        run: |
+          set -euo pipefail
+          mkdir -p build-arm64/inputs
+          cd build-arm64/inputs
+          curl --fail --location --retry 3 -o ndk.zip https://dl.google.com/android/repository/android-ndk-r23b-linux.zip
+          curl --fail --location --retry 3 -o kernel.deb 'https://deb.debian.org/debian-security/pool/updates/main/l/linux-signed-arm64/linux-image-6.12.118+deb13-arm64_6.12.118-1_arm64.deb'
+          curl --fail --location --retry 3 -o busybox.deb 'https://deb.debian.org/debian/pool/main/b/busybox/busybox-static_1.37.0-6+b9_arm64.deb'
+          curl --fail --location --retry 3 -o Wrapper.arm64.latest.zip 'https://github.com/SyngUp/wrapper/releases/download/wrapper.arm64.latest/Wrapper.arm64.latest.zip'
+          sha256sum --check --strict <<'SHA256'
+          c6e97f9c8cfe5b7be0a9e6c15af8e7a179475b7ded23e2d1c1fa0945d6fb4382  ndk.zip
+          e4326441e404a21af104a07bf207090737c1a276a30c67413c3548b764e4c050  kernel.deb
+          c833be48abfa16bc19c4966ec93e289ff1ce5d2f1476cad3a57bd105378cd15c  busybox.deb
+          8de5da67e375038ff5a08761c71ccaf90ac5ec711a6d0924ba7328b5e116e0a6  Wrapper.arm64.latest.zip
+          SHA256
+          unzip -q ndk.zip
+          dpkg-deb -x kernel.deb kernel
+          dpkg-deb -x busybox.deb busybox
+
+      - name: Build ARM64 Android Lite, both guest layouts and the launcher
+        run: |
+          set -euo pipefail
+          inputs="$PWD/build-arm64/inputs"
+          bash qemu/prepare-arm64-rootfs.sh "$inputs/Wrapper.arm64.latest.zip" build-arm64/rootfs
+          cmake -S . -B build-arm64/lite -DCMAKE_BUILD_TYPE=Release -DBUILD_HOST_LAUNCHERS=OFF \
+            -DLITE_ANDROID_ARCH=aarch64 -DLITE_ROOTFS="$PWD/build-arm64/rootfs" \
+            -DANDROID_NDK_PATH="$inputs/android-ndk-r23b"
+          cmake --build build-arm64/lite --target lite -j2
+          QEMU_BUILD_LAYOUT=both bash qemu/build-arm64.sh --rootfs build-arm64/rootfs \
+            --output build-arm64/qemu-arm64 \
+            --kernel "$inputs/kernel/boot/vmlinuz-6.12.118+deb13-arm64" \
+            --modules "$inputs/kernel/usr/lib/modules/6.12.118+deb13-arm64" \
+            --busybox "$inputs/busybox/usr/bin/busybox"
+          c++ -std=c++11 -O2 -Wall -Wextra -Werror -o build-arm64/wrapper-lite-qemu wrapper-lite-qemu.cpp
+
+      - name: Boot both ARM64 layouts with restricted networking
+        run: |
+          set -euo pipefail
+          test -s build-arm64/qemu-arm64/split/initramfs.cpio.gz
+          test -s build-arm64/qemu-arm64/split/system.qcow2
+          python3 tests/smoke_arm64_qemu_package.py build-arm64 \
+            --qemu "$(command -v qemu-system-aarch64)" --layout legacy
+          python3 tests/smoke_arm64_qemu_package.py build-arm64 \
+            --qemu "$(command -v qemu-system-aarch64)" --layout split
+
+      - name: Verify ARM64 indirect returns and SDK ownership without a NIC
+        run: |
+          set -euo pipefail
+          inputs="$PWD/build-arm64/inputs"
+          toolchain="$inputs/android-ndk-r23b/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          fixture="$(mktemp -d)"
+          trap 'rm -rf "$fixture"' EXIT
+          cp -a build-arm64/rootfs "$fixture/root"
+          mkdir -p "$fixture/root/bin" "$fixture/root/proc" "$fixture/root/sys" "$fixture/root/dev"
+          cp "$inputs/busybox/usr/bin/busybox" "$fixture/root/bin/"
+          "$toolchain/aarch64-linux-android22-clang++" -std=c++11 -O2 -nostdlib -static \
+            -fno-stack-protector -fno-exceptions -fno-rtti -ffunction-sections -fdata-sections \
+            -Wl,--gc-sections tests/arm64_sret_abi.cpp lite/arm64_sret.S -o "$fixture/root/sret-test"
+          "$toolchain/aarch64-linux-android22-clang++" -std=c++11 -O1 \
+            -ffunction-sections -fdata-sections -I. -Ibuild-arm64/lite/_deps/cjson-src \
+            tests/library_abi.cpp lite/arm64_sret.S -Wl,--gc-sections -Lbuild-arm64/rootfs/system/lib64 \
+            -landroidappmusic -lstoreservicescore -lmediaplatform -lc++_shared -llog -lcurl -ldl \
+            -o "$fixture/root/system/bin/library-abi"
+          cat > "$fixture/root/init" <<'INIT'
+          #!/bin/busybox sh
+          /bin/busybox mount -t proc proc /proc
+          /bin/busybox mount -t sysfs sysfs /sys
+          /bin/busybox mount -t devtmpfs devtmpfs /dev
+          /sret-test
+          echo "SRET_EXIT=$?"
+          /system/bin/library-abi
+          echo "LIBRARY_ABI_EXIT=$?"
+          /bin/busybox poweroff -f
+          INIT
+          chmod +x "$fixture/root/init"
+          (cd "$fixture/root" && find . -print0 | cpio --null -o -H newc --quiet | gzip -n) > "$fixture/abi.cpio.gz"
+          timeout 90s qemu-system-aarch64 -machine virt -cpu max -accel tcg -m 512 \
+            -kernel build-arm64/qemu-arm64/vmlinuz-lite-qemu -initrd "$fixture/abi.cpio.gz" \
+            -append 'console=ttyAMA0 quiet panic=-1' -display none -serial stdio -nic none -no-reboot |
+            tr -d '\r' | tee "$fixture/abi.log"
+          grep -qx ARM64_SRET_ABI_PASSED "$fixture/abi.log"
+          grep -qx SRET_EXIT=0 "$fixture/abi.log"
+          grep -qx '10000 Android ABI ownership cycles passed' "$fixture/abi.log"
+          grep -qx LIBRARY_ABI_EXIT=0 "$fixture/abi.log"
+
+      - name: Upload ARM64 guest assets for the Windows job
+        uses: actions/upload-artifact@v7
+        with:
+          name: wrapper-arm64-guest
+          path: |
+            build-arm64/wrapper-lite-qemu
+            build-arm64/qemu-arm64
+          if-no-files-found: error
+
+  windows:
+    name: Windows 11 ARM64 launcher and guest smoke
+    needs: guest
+    runs-on: windows-11-arm
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Download ARM64 guest assets
+        uses: actions/download-artifact@v8
+        with:
+          name: wrapper-arm64-guest
+          path: dist
+
+      - name: Build the Windows ARM64 launcher
+        shell: pwsh
+        run: |
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vs = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.ARM64 -property installationPath
+          if (-not $vs) { Write-Error 'Visual Studio ARM64 toolchain not found'; exit 1 }
+          $vcvars = Join-Path $vs 'VC\Auxiliary\Build\vcvarsall.bat'
+          if (-not (Test-Path $vcvars)) { Write-Error "vcvarsall.bat not found under $vs"; exit 1 }
+          @"
+          @echo off
+          call "$vcvars" arm64
+          if errorlevel 1 exit /b %errorlevel%
+          cl /nologo /std:c++14 /EHsc /O2 /D_CRT_SECURE_NO_WARNINGS /Fe:wrapper-lite-qemu.exe wrapper-lite-qemu.cpp
+          "@ | Set-Content -Encoding ascii build-arm64-launcher.cmd
+          cmd /c build-arm64-launcher.cmd
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Copy-Item wrapper-lite-qemu.exe dist/wrapper-lite-qemu.exe
+
+      - name: Verify the launcher is a native ARM64 PE
+        shell: pwsh
+        run: |
+          $json = python tools/windows-arm64-host-diagnostics.py --pe wrapper-lite-qemu.exe | ConvertFrom-Json
+          $image = $json.images[0]
+          if ($image.status -ne 'ok' -or $image.machine -ne 'arm64') {
+            Write-Error ("unexpected launcher PE: " + ($json | ConvertTo-Json -Compress))
+            exit 1
+          }
+          python tools/windows-arm64-host-diagnostics.py --exit-code 3221225512 > $null
+          python tools/windows-arm64-host-diagnostics.py --self-test
+
+      - name: Install native ARM64 QEMU
+        shell: pwsh
+        run: |
+          winget install --id SoftwareFreedomConservancy.QEMU --exact --silent --accept-source-agreements --accept-package-agreements
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $q = Get-ChildItem 'C:\Program Files\qemu' -Filter 'qemu-system-aarch64.exe' -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
+          if (-not $q) {
+            $cmd = Get-Command qemu-system-aarch64.exe -ErrorAction SilentlyContinue
+            if ($cmd) { $q = Get-Item $cmd.Source }
+          }
+          if (-not $q) { Write-Error 'qemu-system-aarch64.exe was not installed'; exit 1 }
+          $q.DirectoryName | Out-File -Append -Encoding utf8 $env:GITHUB_PATH
+          & $q.FullName --version
+
+      - name: Bundle native ARM64 QEMU beside the guest assets
+        shell: pwsh
+        run: |
+          $q = Get-Command qemu-system-aarch64.exe -ErrorAction Stop
+          $src = $q.Source
+          $dir = Split-Path $src
+          $dst = Join-Path (Join-Path 'dist' 'qemu-arm64') 'bin'
+          New-Item -ItemType Directory -Force -Path $dst | Out-Null
+          Copy-Item $src $dst
+          Get-ChildItem $dir -Filter '*.dll' -File | ForEach-Object { Copy-Item $_.FullName $dst }
+          $share = Join-Path $dir 'share'
+          if (Test-Path $share) { Copy-Item -Recurse -Force (Join-Path $share '*') $dst }
+          & (Join-Path $dst 'qemu-system-aarch64.exe') --version
+
+      - name: Boot the packaged ARM64 split guest on Windows with TCG
+        shell: pwsh
+        run: |
+          python tests/smoke_arm64_qemu_package.py dist --layout split --timeout 420
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Upload Windows ARM64 package
+        uses: actions/upload-artifact@v7
+        with:
+          name: wrapper-lite-qemu-windows-arm64
+          path: dist
+          if-no-files-found: error

@@ -3,6 +3,7 @@
 Baseline at review: `work` (`ce4f10cbd1f9c926b8dd9b8a1719be1c8e182a88`).
 This isolated diagnostic helper is not an ARM64 application port or a release. It does not
 start a guest, modify binaries, contact a network service, or handle media/authentication.
+The branch's ARM64 guest port is described in [windows-arm64-guest.md](windows-arm64-guest.md).
 
 ## Run
 

@@ -52,6 +52,18 @@ so no rooted device or native chroot is required. Prebuilt releases already
 bundle QEMU plus its firmware in `qemu/bin/` for Linux, macOS, Windows and
 Android.
 
+### Windows on Arm (ARM64)
+
+The Windows ARM64 build of the launcher uses a native ARM64 guest when the
+native host architecture is Arm64. Its kernel, initramfs, system disk and data
+disk live in `qemu-arm64/` beside `wrapper-lite-qemu.exe`, with the same
+`legacy` and `split` layouts as the x86_64 guest. The default accelerator is
+WHPX where Windows 11 24H2 or later exposes it, with an automatic TCG fallback;
+use `--accel tcg` to select software emulation explicitly. `--guest-arch x86_64`
+keeps the original x86_64 guest available (it runs under TCG on an ARM64 host).
+See [Windows ARM64 guest](docs/windows-arm64-guest.md) for requirements, build
+steps and validation scope.
+
 ```bash
 # one-time: build the launcher (or download a prebuilt release)
 c++ -std=c++11 -O2 -o wrapper-lite-qemu wrapper-lite-qemu.cpp
@@ -153,6 +165,7 @@ Omitting `source` uses the existing playback/download selection and fallback.
 | `--log-file` | — | log file path |
 | `--token-refresh-interval` | `1800` | background refresh interval in seconds |
 | `--cors` | off | send CORS headers (`Access-Control-Allow-Origin: *`) and answer `OPTIONS` preflights so browser pages on any origin can call the API; the API has no authentication, so only enable it on instances you trust to be reachable |
+| `--offline-status` | off | initialize the SDK request context and serve only `/status` for offline probes (conflicts with `--login`); no token cache, lease or background refresh is used |
 
 ## Device info
 
@@ -188,6 +201,7 @@ Pass `--device-info <string>` to override the entire string explicitly.
 | `--smp <N>` | `2` | guest CPU count |
 | `--accel <accel>` | auto | force acceleration (`kvm`, `hvf`, `whpx`, `tcg`) |
 | `--layout <mode>` | auto | choose the guest layout (`auto`, `legacy`, `split`) |
+| `--guest-arch <arch>` | auto | guest architecture (`x86_64`, `aarch64`; `arm64` is an alias). Windows on Arm defaults to `aarch64`, other hosts to `x86_64` |
 | `--qemu-bin <path>` | auto | QEMU binary path |
 
 Environment variables (fallbacks; command-line flags take precedence):

@@ -21,6 +21,21 @@ load_modules() {
 /bin/busybox mount -t devpts devpts /dev/pts 2>/dev/null || true
 /bin/busybox hostname wrapper-lite
 
+# The ARM64 builder stages the matching kernel modules and their dependency
+# order. Load that complete set once; the architecture-neutral setup below
+# then only needs the devices to exist. The x86_64 build keeps its
+# individually staged modules and early-NIC load order.
+arm64_modules=/wrapper-arm64-modules/load-order
+if [ -f "$arm64_modules" ]; then
+    while IFS= read -r module; do
+        if ! /bin/busybox insmod "$module"; then
+            echo "[init] failed to load required module $module" >&2
+            /bin/busybox poweroff -f
+            exit 1
+        fi
+    done < "$arm64_modules"
+fi
+
 # Start the NIC early so link negotiation overlaps the disk setup.
 load_modules virtio virtio_ring virtio_pci_modern_dev virtio_pci_legacy_dev virtio_pci
 if [ -f /.lite-split ]; then
@@ -77,7 +92,12 @@ else
         [ -e /dev/vda ] && break
         /bin/busybox sleep 1
     done
-    /bin/busybox mount -t ext4 /dev/vda /data 2>/dev/null || echo "[init] data disk mount failed"
+    if ! /bin/busybox mount -t ext4 /dev/vda /data 2>/dev/null; then
+        echo "[init] data disk mount failed"
+        # The ARM64 builder always supplies its complete, checked module set;
+        # a failed data mount there is fatal rather than a degraded service.
+        [ ! -f "$arm64_modules" ] || boot_failed data
+    fi
     args=/data/.lite-qemu-args
     /bin/busybox rm -f "$args"
     if [ -f /sys/firmware/qemu_fw_cfg/by_name/lite_args/raw ]; then

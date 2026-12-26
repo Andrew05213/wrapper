@@ -21,6 +21,16 @@
 #define IMPORT_EXTERN extern
 #endif
 
+// AArch64 passes an indirect C++ result in x8. These declarations keep the
+// bridge's explicit output pointer and route through the matching ARM64 thunk.
+// Aggregates declared with a by-value return use the compiler's ABI directly.
+#if defined(__aarch64__)
+#define IMPORT_SRET_OUT(result, symbol, args) \
+    IMPORT_EXTERN result symbol args __asm__(#symbol "_wrapper_arm64_sret")
+#else
+#define IMPORT_SRET_OUT(result, symbol, args) IMPORT_EXTERN result symbol args
+#endif
+
 struct shared_ptr {
 	void *obj;
 	void *ctrl_blk;
@@ -83,10 +93,12 @@ IMPORT_EXTERN void *curl_easy_init();
 IMPORT_EXTERN void *curl_easy_perform(void *);
 IMPORT_EXTERN void curl_easy_cleanup(void *);
 
-IMPORT_EXTERN void _ZN20androidstoreservices30SVSubscriptionStatusMgrFactory6createEv(struct shared_ptr *);
-IMPORT_EXTERN void
-_ZN20androidstoreservices27SVSubscriptionStatusMgrImpl33checkSubscriptionStatusFromSourceERKNSt6__ndk110shared_ptrIN17storeservicescore14RequestContextEEERKNS_23SVSubscriptionStatusMgr26SVSubscriptionStatusSourceE(
-	struct shared_ptr *, void *, struct shared_ptr *, int *);
+IMPORT_SRET_OUT(void,
+                _ZN20androidstoreservices30SVSubscriptionStatusMgrFactory6createEv,
+                (struct shared_ptr *));
+IMPORT_SRET_OUT(void,
+                _ZN20androidstoreservices27SVSubscriptionStatusMgrImpl33checkSubscriptionStatusFromSourceERKNSt6__ndk110shared_ptrIN17storeservicescore14RequestContextEEERKNS_23SVSubscriptionStatusMgr26SVSubscriptionStatusSourceE,
+                (struct shared_ptr *, void *, struct shared_ptr *, int *));
 IMPORT_EXTERN void
 _ZN17storeservicescore14RequestContext24setFairPlayDirectoryPathERKNSt6__ndk112basic_stringIcNS1_11char_traitsIcEENS1_9allocatorIcEEEE(
 	void *, union std_string *);
@@ -96,11 +108,12 @@ IMPORT_EXTERN void _resolv_set_nameservers_for_net(unsigned netid, const char **
 IMPORT_EXTERN void
 _ZN14FootHillConfig6configERKNSt6__ndk112basic_stringIcNS0_11char_traitsIcEENS0_9allocatorIcEEEE(union std_string *);
 
-IMPORT_EXTERN void
-_ZNSt6__ndk110shared_ptrIN17storeservicescore14RequestContextEE11make_sharedIJRNS_12basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEEEEEES3_DpOT_(
-	struct shared_ptr *, union std_string *);
-IMPORT_EXTERN void _ZNSt6__ndk110shared_ptrIN20androidstoreservices28AndroidPresentationInterfaceEE11make_sharedIJEEES3_DpOT_(
-	struct shared_ptr *);
+IMPORT_SRET_OUT(void,
+                _ZNSt6__ndk110shared_ptrIN17storeservicescore14RequestContextEE11make_sharedIJRNS_12basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEEEEEES3_DpOT_,
+                (struct shared_ptr *, union std_string *));
+IMPORT_SRET_OUT(void,
+                _ZNSt6__ndk110shared_ptrIN20androidstoreservices28AndroidPresentationInterfaceEE11make_sharedIJEEES3_DpOT_,
+                (struct shared_ptr *));
 
 IMPORT_EXTERN void
 _ZN20androidstoreservices28AndroidPresentationInterface16setDialogHandlerEPFvlNSt6__ndk110shared_ptrIN17storeservicescore14ProtocolDialogEEENS2_INS_36AndroidProtocolDialogResponseHandlerEEEE(
@@ -113,14 +126,16 @@ IMPORT_EXTERN void
 _ZN17storeservicescore14RequestContext24setPresentationInterfaceERKNSt6__ndk110shared_ptrINS_21PresentationInterfaceEEE(
 	void *, struct shared_ptr *);
 
-IMPORT_EXTERN void
-_ZNSt6__ndk110shared_ptrIN17storeservicescore16AuthenticateFlowEE11make_sharedIJRNS0_INS1_14RequestContextEEEEEES3_DpOT_(
-	struct shared_ptr *, struct shared_ptr *);
+IMPORT_SRET_OUT(void,
+                _ZNSt6__ndk110shared_ptrIN17storeservicescore16AuthenticateFlowEE11make_sharedIJRNS0_INS1_14RequestContextEEEEEES3_DpOT_,
+                (struct shared_ptr *, struct shared_ptr *));
 IMPORT_EXTERN void _ZN17storeservicescore16AuthenticateFlow3runEv(void *);
 IMPORT_EXTERN struct shared_ptr *_ZNK17storeservicescore16AuthenticateFlow8responseEv(void *);
 IMPORT_EXTERN int _ZNK17storeservicescore20AuthenticateResponse12responseTypeEv(void *);
 IMPORT_EXTERN const int *_ZNK17storeservicescore20AuthenticateResponse6statusEv(void *);
-IMPORT_EXTERN void _ZNK17storeservicescore14RequestContext9userAgentEv(void *, void *);
+IMPORT_SRET_OUT(void,
+                _ZNK17storeservicescore14RequestContext9userAgentEv,
+                (void *, void *));
 IMPORT_EXTERN const long *_ZNK17storeservicescore19StoreErrorCondition17externalErrorCodeEv(void *);
 IMPORT_EXTERN void _ZN17storeservicescore20AuthenticateResponseC1ERKNSt6__ndk110shared_ptrINS_11URLResponseEEE(void *, struct shared_ptr *);
 IMPORT_EXTERN int _ZNK17storeservicescore14ProtocolDialog10dialogKindEv(void *);
@@ -158,14 +173,18 @@ IMPORT_EXTERN union std_string *_ZNK17storeservicescore18CredentialsRequest13okB
 IMPORT_EXTERN union std_string *_ZNK17storeservicescore18CredentialsRequest17cancelButtonTitleEv(void *);
 // okButtonAction() is a borrowed shared_ptr member, NOT a string.
 IMPORT_EXTERN struct shared_ptr *_ZNK17storeservicescore18CredentialsRequest14okButtonActionEv(void *);
-IMPORT_EXTERN void _ZNK17storeservicescore18CredentialsRequest6dialogEv(void *, void *);
+IMPORT_SRET_OUT(void,
+                _ZNK17storeservicescore18CredentialsRequest6dialogEv,
+                (void *, void *));
 IMPORT_EXTERN uint8_t _ZNK17storeservicescore14ProtocolDialog29allowsBiometricAuthenticationEv(void *);
 IMPORT_EXTERN int _ZNK17storeservicescore17ProtocolTextField12keyboardTypeEv(void *);
 IMPORT_EXTERN uint8_t _ZNK17storeservicescore17ProtocolTextField8isSecureEv(void *);
 IMPORT_EXTERN union std_string *_ZNK17storeservicescore17ProtocolTextField5labelEv(void *);
 IMPORT_EXTERN void _ZN17storeservicescore22ProtocolDialogResponse17setTextFieldValueERKNSt6__ndk110shared_ptrINS_17ProtocolTextFieldEEERKNS1_12basic_stringIcNS1_11char_traitsIcEENS1_9allocatorIcEEEE(void *, struct shared_ptr *, union std_string *);
 // valueForTextField returns an owning string by hidden sret, not a member reference.
-IMPORT_EXTERN void _ZN17storeservicescore22ProtocolDialogResponse17valueForTextFieldERKNSt6__ndk110shared_ptrINS_17ProtocolTextFieldEEE(void *, void *, struct shared_ptr *);
+IMPORT_SRET_OUT(void,
+                _ZN17storeservicescore22ProtocolDialogResponse17valueForTextFieldERKNSt6__ndk110shared_ptrINS_17ProtocolTextFieldEEE,
+                (void *, void *, struct shared_ptr *));
 
 IMPORT_EXTERN void
 _ZN20androidstoreservices28AndroidPresentationInterface28handleProtocolDialogResponseERKlRKNSt6__ndk110shared_ptrIN17storeservicescore22ProtocolDialogResponseEEE(
@@ -200,14 +219,16 @@ IMPORT_EXTERN struct std_vector *_ZNK17storeservicescore14ProtocolDialog7buttons
 IMPORT_EXTERN union std_string *_ZNK17storeservicescore14ProtocolButton5titleEv(void *);
 
 // storeservicescore::DeviceGUID::instance()
-IMPORT_EXTERN void _ZN17storeservicescore10DeviceGUID8instanceEv(struct shared_ptr *);
+IMPORT_SRET_OUT(void,
+                _ZN17storeservicescore10DeviceGUID8instanceEv,
+                (struct shared_ptr *));
 // storeservicescore::DeviceGUID::configure(std::__ndk1::basic_string<char,
 // std::__ndk1::char_traits<char>, std::__ndk1::allocator<char> > const&,
 // std::__ndk1::basic_string<char, std::__ndk1::char_traits<char>,
 // std::__ndk1::allocator<char> > const&, unsigned int const&, bool const&)
-IMPORT_EXTERN void
-_ZN17storeservicescore10DeviceGUID9configureERKNSt6__ndk112basic_stringIcNS1_11char_traitsIcEENS1_9allocatorIcEEEES9_RKjRKb(
-	void *, void *, union std_string *, union std_string *, unsigned int *, uint8_t *);
+IMPORT_SRET_OUT(void,
+                _ZN17storeservicescore10DeviceGUID9configureERKNSt6__ndk112basic_stringIcNS1_11char_traitsIcEENS1_9allocatorIcEEEES9_RKjRKb,
+                (void *, void *, union std_string *, union std_string *, unsigned int *, uint8_t *));
 
 // mediaplatform::DebugLogEnabledForPriority(mediaplatform::LogPriority)
 IMPORT_EXTERN uint8_t _ZN13mediaplatform26DebugLogEnabledForPriorityENS_11LogPriorityE();
@@ -255,21 +276,22 @@ IMPORT_EXTERN void
 _ZN17storeservicescore20RequestContextConfig24setFairPlayDirectoryPathERKNSt6__ndk112basic_stringIcNS1_11char_traitsIcEENS1_9allocatorIcEEEE(
 	void *, union std_string *);
 
-IMPORT_EXTERN void
-_ZN17storeservicescore14RequestContext4initERKNSt6__ndk110shared_ptrINS_20RequestContextConfigEEE(void *, void *,
-																								  struct shared_ptr *);
+IMPORT_SRET_OUT(void,
+                _ZN17storeservicescore14RequestContext4initERKNSt6__ndk110shared_ptrINS_20RequestContextConfigEEE,
+                (void *, void *, struct shared_ptr *));
 
 IMPORT_EXTERN void *_ZN21SVFootHillSessionCtrl8instanceEv();
 IMPORT_EXTERN void *_ZN21SVFootHillSessionCtrl7destroyEv();
 IMPORT_EXTERN void _ZN21SVFootHillSessionCtrl9cleanKeysERKNSt6__ndk112basic_stringIcNS0_11char_traitsIcEENS0_9allocatorIcEEEE(
 	void *, union std_string *);
-IMPORT_EXTERN void
-_ZN21SVFootHillSessionCtrl16getPersistentKeyERKNSt6__ndk112basic_stringIcNS0_11char_traitsIcEENS0_9allocatorIcEEEES8_S8_S8_S8_S8_S8_S8_(
-	struct shared_ptr *, void *, union std_string *, union std_string *, union std_string *, union std_string *,
-	union std_string *, union std_string *, union std_string *, union std_string *);
-IMPORT_EXTERN void
-_ZN21SVFootHillSessionCtrl14decryptContextERKNSt6__ndk112basic_stringIcNS0_11char_traitsIcEENS0_9allocatorIcEEEERKN11SVDecryptor15SVDecryptorTypeERKb(
-	struct shared_ptr *ret, void *sessCtrlInstance, union std_string *ckc);
+IMPORT_SRET_OUT(void,
+                _ZN21SVFootHillSessionCtrl16getPersistentKeyERKNSt6__ndk112basic_stringIcNS0_11char_traitsIcEENS0_9allocatorIcEEEES8_S8_S8_S8_S8_S8_S8_,
+                (struct shared_ptr *, void *, union std_string *, union std_string *,
+                 union std_string *, union std_string *, union std_string *, union std_string *,
+                 union std_string *, union std_string *));
+IMPORT_SRET_OUT(void,
+                _ZN21SVFootHillSessionCtrl14decryptContextERKNSt6__ndk112basic_stringIcNS0_11char_traitsIcEENS0_9allocatorIcEEEERKN11SVDecryptor15SVDecryptorTypeERKb,
+                (struct shared_ptr *ret, void *sessCtrlInstance, union std_string *ckc));
 IMPORT_EXTERN void _ZNSt6__ndk110shared_ptrI18SVFootHillPContextED2Ev(struct shared_ptr *);
 IMPORT_EXTERN void _ZNSt6__ndk119__shared_weak_count16__release_sharedEv(void *);
 IMPORT_EXTERN void _ZNSt6__ndk112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEED2Ev(union std_string *);
@@ -288,15 +310,19 @@ IMPORT_EXTERN void _ZN8FootHill24defaultContextIdentifierEv(void *);
 IMPORT_EXTERN void _ZN21RequestContextManager9configureERKNSt6__ndk110shared_ptrIN17storeservicescore14RequestContextEEE(
 	struct shared_ptr *);
 
-IMPORT_EXTERN struct shared_ptr *_ZN22SVPlaybackLeaseManager12requestAssetERKmRKNSt6__ndk16vectorINS2_12basic_stringIcNS2_11char_traitsIcEENS2_9allocatorIcEEEENS7_IS9_EEEERKb(
-	void *, void *, unsigned long *, struct std_vector *, uint8_t *
-);
+IMPORT_SRET_OUT(struct shared_ptr *,
+                _ZN22SVPlaybackLeaseManager12requestAssetERKmRKNSt6__ndk16vectorINS2_12basic_stringIcNS2_11char_traitsIcEENS2_9allocatorIcEEEENS7_IS9_EEEERKb,
+                (void *, void *, unsigned long *, struct std_vector *, uint8_t *));
 IMPORT_EXTERN uint8_t _ZNK23SVPlaybackAssetResponse13hasValidAssetEv(void *);
 IMPORT_EXTERN const int *_ZNK23SVPlaybackAssetResponse9errorCodeEv(void *);
 IMPORT_EXTERN struct shared_ptr *_ZNK23SVPlaybackAssetResponse13playbackAssetEv(void *);
-IMPORT_EXTERN union std_string *_ZNK17storeservicescore13PlaybackAsset9URLStringEv(void *, uint8_t *);
+IMPORT_SRET_OUT(union std_string *,
+                _ZNK17storeservicescore13PlaybackAsset9URLStringEv,
+                (void *, uint8_t *));
 
-IMPORT_EXTERN union std_string *_ZNK17storeservicescore14RequestContext20storeFrontIdentifierERKNSt6__ndk110shared_ptrINS_6URLBagEEE(void *, void *, struct shared_ptr *);
+IMPORT_SRET_OUT(union std_string *,
+                _ZNK17storeservicescore14RequestContext20storeFrontIdentifierERKNSt6__ndk110shared_ptrINS_6URLBagEEE,
+                (void *, void *, struct shared_ptr *));
 
 IMPORT_EXTERN void _ZN21SVFootHillSessionCtrl16resetAllContextsEv(void *);
 IMPORT_EXTERN int __android_log_print(int prio, const char *tag, const char *fmt, ...);
@@ -306,7 +332,9 @@ IMPORT_EXTERN void *_ZTVNSt6__ndk120__shared_ptr_emplaceIN13mediaplatform11HTTPM
 IMPORT_EXTERN void *_ZN13mediaplatform11HTTPMessageC2ENSt6__ndk112basic_stringIcNS1_11char_traitsIcEENS1_9allocatorIcEEEES7_(void *,  union std_string *, union std_string *);
 IMPORT_EXTERN void _ZN13mediaplatform11HTTPMessage9setHeaderERKNSt6__ndk112basic_stringIcNS1_11char_traitsIcEENS1_9allocatorIcEEEES9_(void *, union std_string *, union std_string *);
 IMPORT_EXTERN void _ZN13mediaplatform11HTTPMessage11setBodyDataEPcm(void *,char *, u_long);
-IMPORT_EXTERN void *_ZN17storeservicescore10DeviceGUID4guidEv(void *, void *);
+IMPORT_SRET_OUT(void *,
+                _ZN17storeservicescore10DeviceGUID4guidEv,
+                (void *, void *));
 IMPORT_EXTERN char *_ZNK13mediaplatform4Data5bytesEv(void *);
 IMPORT_EXTERN size_t _ZNK13mediaplatform4Data6lengthEv(void *);
 IMPORT_EXTERN void *_ZN17storeservicescore10URLRequestC2ERKNSt6__ndk110shared_ptrIN13mediaplatform11HTTPMessageEEERKNS2_INS_14RequestContextEEE(void *, struct shared_ptr *, struct shared_ptr *);
@@ -325,13 +353,17 @@ IMPORT_EXTERN struct shared_ptr *_ZNK17storeservicescore15PurchaseRequest8respon
 IMPORT_EXTERN struct shared_ptr *_ZN17storeservicescore16PurchaseResponse5errorEv(void *);
 IMPORT_EXTERN struct std_vector _ZNK17storeservicescore16PurchaseResponse5itemsEv(void *);
 IMPORT_EXTERN struct std_vector _ZNK17storeservicescore12PurchaseItem6assetsEv(void *);
-IMPORT_EXTERN union std_string *_ZNK17storeservicescore13PurchaseAsset3URLEv(void *, void *);
+IMPORT_SRET_OUT(union std_string *,
+                _ZNK17storeservicescore13PurchaseAsset3URLEv,
+                (void *, void *));
 IMPORT_EXTERN const int *_ZNK17storeservicescore19StoreErrorCondition9errorCodeEv(void *);
 IMPORT_EXTERN const char *_ZNK17storeservicescore19StoreErrorCondition4whatEv(void *);
 IMPORT_EXTERN struct shared_ptr *_ZNK17storeservicescore20AuthenticateResponse5errorEv(void *);
 IMPORT_EXTERN union std_string *_ZNK17storeservicescore20AuthenticateResponse15customerMessageEv(void *);
 
-IMPORT_EXTERN void *_ZN17storeservicescore14RequestContext8fairPlayEv(void *, void *);
+IMPORT_SRET_OUT(void *,
+                _ZN17storeservicescore14RequestContext8fairPlayEv,
+                (void *, void *));
 IMPORT_EXTERN struct std_vector _ZN17storeservicescore8FairPlay21getSubscriptionStatusEv(void *);
 
 

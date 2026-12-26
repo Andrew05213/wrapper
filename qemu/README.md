@@ -76,6 +76,37 @@ Hosts running an already built bundle need no encoder.
 c++ -std=c++11 -O2 -o wrapper-lite-qemu wrapper-lite-qemu.cpp
 ```
 
+## ARM64 guest
+
+`--guest-arch aarch64` selects the ARM64 guest, whose files live in the sibling
+`qemu-arm64/` directory (same layout, including the optional `split/` pair).
+The Windows ARM64 build of the launcher selects it by default on Arm64 Windows;
+other hosts keep x86_64 unless the flag is passed. The x86_64 guest remains
+available with `--guest-arch x86_64`.
+
+Build the ARM64 Android Lite and guest on Linux from a staged ARM64 runtime:
+
+```bash
+bash qemu/prepare-arm64-rootfs.sh Wrapper.arm64.latest.zip build-arm64/rootfs
+cmake -S . -B build-arm64/lite -DCMAKE_BUILD_TYPE=Release -DBUILD_HOST_LAUNCHERS=OFF \
+  -DLITE_ANDROID_ARCH=aarch64 -DLITE_ROOTFS="$PWD/build-arm64/rootfs" \
+  -DANDROID_NDK_PATH="$PWD/android-ndk-r23b"
+cmake --build build-arm64/lite --target lite -j2
+QEMU_BUILD_LAYOUT=both bash qemu/build-arm64.sh --rootfs build-arm64/rootfs \
+  --output build-arm64/qemu-arm64 --kernel /path/to/vmlinuz-arm64 \
+  --modules /path/to/lib/modules/<release> --busybox /path/to/static-busybox-arm64
+```
+
+The ARM64 builder follows the same layout switches as `build.sh`
+(`QEMU_BUILD_LAYOUT=auto|both|legacy`) and reuses `compress-initramfs.sh` with
+the sibling kernel config. It loads the matching modules in dependency order
+through `wrapper-arm64-modules/load-order`. The guest uses the `virt` machine
+and VirtIO MMIO devices (`virtio-net-device`, `virtio-blk-device`); the
+x86_64 guest keeps its existing PCI/E1000 devices. Both layouts use the same
+argument transport and read-only system disk contract as the x86_64 guest.
+See [Windows ARM64 guest](../docs/windows-arm64-guest.md) for pinned inputs,
+the upstream ARM64 runtime and validation status.
+
 ## Run
 
 ```bash
@@ -92,7 +123,7 @@ wrapper-lite inside the guest. See the main README for the full option list.
 
 | Launcher option | Behavior |
 |---|---|
-| `--layout auto` | Check for both nonempty regular files in `qemu/split/` before starting QEMU. Select split if present, legacy otherwise. |
+| `--layout auto` | Check for both nonempty regular files in `qemu/split/` (or `qemu-arm64/split/`) before starting QEMU. Select split if present, legacy otherwise. |
 | `--layout legacy` | Use the standalone initramfs, e1000 and a single writable VirtIO data disk. |
 | `--layout split` | Require both split files, use VirtIO networking and attach two explicitly identified disks. |
 
@@ -108,6 +139,10 @@ replay disabled and `lite-data` read-write at `/data`. Invalid mounts stop
 the guest before Lite starts. Check for a successful `/status` response for
 service readiness. A guest power-off can return a zero QEMU exit status
 even if init reported `[init] boot failed`.
+
+The ARM64 guest has the same two layouts. Its init runs the complete
+dependency-ordered module set before the shared mount checks, and a failed
+ARM64 legacy data mount is fatal instead of a degraded service.
 
 The launcher passes one argument per line through a temporary host file
 and removes it on normal exit. Protect the host directory and avoid putting

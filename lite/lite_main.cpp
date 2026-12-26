@@ -353,6 +353,11 @@ static void handle_m3u8(const httplib::Request& req, httplib::Response& res) {
 }
 
 static void handle_key(const httplib::Request& req, httplib::Response& res) {
+#if !defined(__x86_64__)
+    res.status = 501;
+    res.set_content(json_error(501, "key template unavailable on this architecture"), "application/json");
+    return;
+#endif
     auto adamId = req.get_param_value("adamId");
     auto uri = req.get_param_value("uri");
     if (adamId.empty()) {
@@ -582,6 +587,35 @@ static void signal_worker() {
     }
 }
 
+static int serve_lite(httplib::Server& svr, bool offline_status) {
+    g_refresh_stop.store(false);
+    std::thread refresh_thread;
+    if (!offline_status) refresh_thread = std::thread(token_refresh_worker);
+    g_svr = &svr;
+    std::thread sig_thread(signal_worker);
+
+    LOG_INFO("wrapper-lite listening on %s:%d", g_host.c_str(), g_port);
+    const bool served = svr.listen(g_host.c_str(), g_port);
+
+    g_refresh_stop.store(true);
+    native_decrypt_close_all();
+    pthread_kill(sig_thread.native_handle(), SIGTERM);
+    if (refresh_thread.joinable()) refresh_thread.join();
+    if (sig_thread.joinable()) sig_thread.join();
+    if (!offline_status) {
+        std::lock_guard<std::mutex> lock(g_tokens_mutex);
+        save_token_cache();
+    }
+    g_svr = nullptr;
+    LOG_INFO("wrapper-lite stopped");
+
+    if (offline_status && !served) {
+        LOG_ERROR("offline_status_listen_failed");
+        return 1;
+    }
+    return 0;
+}
+
 /* ============================== */
 /*     Main entry point           */
 /* ============================== */
@@ -592,6 +626,7 @@ static void print_usage() {
     LOG_INFO("            [--log-level debug|info|warn|error] [--log-file PATH]");
     LOG_INFO("            [--token-refresh-interval SECONDS] [--cors]");
     LOG_INFO("            [--dns ip[,ip...]] [--ca-bundle PATH]");
+    LOG_INFO("            [--offline-status]");
 }
 
 static LogLevel parse_log_level(const std::string& s) {
@@ -602,6 +637,7 @@ static LogLevel parse_log_level(const std::string& s) {
 }
 
 int main(int argc, char* argv[]) {
+    bool offline_status = false;
     setenv("ANDROID_DATA", "/data", 1);
     setenv("ANDROID_ROOT", "/system", 1);
     setenv("TZ", "UTC", 1);
@@ -641,6 +677,7 @@ int main(int argc, char* argv[]) {
         else if (arg == "--base-dir" && i + 1 < cmdline_args.size()) g_base_dir = cmdline_args[++i];
         else if (arg == "--dns" && i + 1 < cmdline_args.size()) g_dns_servers = cmdline_args[++i];
         else if (arg == "--ca-bundle" && i + 1 < cmdline_args.size()) g_ca_bundle = cmdline_args[++i];
+        else if (arg == "--offline-status") offline_status = true;
         else if (arg == "--help" || arg == "-h") {
             print_usage();
             return 0;
@@ -650,6 +687,11 @@ int main(int argc, char* argv[]) {
             print_usage();
             return 1;
         }
+    }
+
+    if (offline_status && g_login_only) {
+        LOG_ERROR("offline_status_conflicts_with_login");
+        return 1;
     }
 
     if (g_dns_servers.empty()) {
@@ -774,17 +816,25 @@ int main(int argc, char* argv[]) {
     g_resolved_device_info = resolve_device_info(""); /* no username in service mode */
     set_device_info(g_resolved_device_info.c_str());
     g_reqCtx = init_ctx();
-    setup_services();
-    const auto cache_start = std::chrono::steady_clock::now();
-    // Leave the Web token fetch to the first consumer. SDK initialization
-    // above can still depend on network availability.
-    load_token_cache();
-    if (g_tokens.music_token.empty()) LOG_WARN("missing music token, run --login first");
-    LOG_DEBUG("service_init sdk_ms=%lld cache_ms=%lld",
-              static_cast<long long>(std::chrono::duration_cast<std::chrono::milliseconds>(
-                  cache_start - sdk_start).count()),
-              static_cast<long long>(std::chrono::duration_cast<std::chrono::milliseconds>(
-                  std::chrono::steady_clock::now() - cache_start).count()));
+    if (offline_status) {
+        if (!g_reqCtx.obj) {
+            LOG_ERROR("offline_status_context_unavailable");
+            return 1;
+        }
+        LOG_INFO("offline_status_ready");
+    } else {
+        setup_services();
+        const auto cache_start = std::chrono::steady_clock::now();
+        // Leave the Web token fetch to the first consumer. SDK initialization
+        // above can still depend on network availability.
+        load_token_cache();
+        if (g_tokens.music_token.empty()) LOG_WARN("missing music token, run --login first");
+        LOG_DEBUG("service_init sdk_ms=%lld cache_ms=%lld",
+                  static_cast<long long>(std::chrono::duration_cast<std::chrono::milliseconds>(
+                      cache_start - sdk_start).count()),
+                  static_cast<long long>(std::chrono::duration_cast<std::chrono::milliseconds>(
+                      std::chrono::steady_clock::now() - cache_start).count()));
+    }
 
     httplib::Server svr;
 
@@ -812,6 +862,11 @@ int main(int argc, char* argv[]) {
             res.set_header("Access-Control-Allow-Private-Network", "true");
             res.status = 204;
         });
+    }
+
+    if (offline_status) {
+        svr.Get("/status", handle_status);
+        return serve_lite(svr, true);
     }
 
     svr.set_logger([](const httplib::Request&, const httplib::Response& res) {
@@ -842,25 +897,5 @@ int main(int argc, char* argv[]) {
         res.set_content(json_error(500, "internal error"), "application/json");
     });
 
-    g_refresh_stop.store(false);
-    g_svr = &svr;
-    std::thread refresh_thread(token_refresh_worker);
-    std::thread sig_thread(signal_worker);
-
-    LOG_INFO("wrapper-lite listening on %s:%d", g_host.c_str(), g_port);
-    svr.listen(g_host.c_str(), g_port);
-
-    g_refresh_stop.store(true);
-    native_decrypt_close_all();
-    pthread_kill(sig_thread.native_handle(), SIGTERM);
-    if (refresh_thread.joinable()) refresh_thread.join();
-    if (sig_thread.joinable()) sig_thread.join();
-    {
-        std::lock_guard<std::mutex> lock(g_tokens_mutex);
-        save_token_cache();
-    }
-    g_svr = nullptr;
-    LOG_INFO("wrapper-lite stopped");
-
-    return 0;
+    return serve_lite(svr, false);
 }

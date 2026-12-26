@@ -36,12 +36,41 @@ static std::string g_tbSize = "64";
 static std::string g_forcedAccel;
 static std::string g_qemuBin;
 static bool g_splitLayout = false;
+/* The ARM64 guest keeps its own assets and QEMU binary name. The original
+   x86_64 guest remains the default everywhere except Windows on Arm. */
+static bool g_arm64Guest = false;
 static const char kSplitInitrd[] = "/split/initramfs.cpio.gz";
 static const char kSystemDisk[] = "/split/system.qcow2";
 
 static std::string getEnv(const char* name, const std::string& def) {
     const char* v = std::getenv(name);
     return v && *v ? v : def;
+}
+
+static bool hostIsArm64() {
+#ifdef _WIN32
+    /* GetNativeSystemInfo reports the native machine even from an x64 process
+       running under Windows on Arm emulation. */
+    SYSTEM_INFO info;
+    GetNativeSystemInfo(&info);
+#ifdef PROCESSOR_ARCHITECTURE_ARM64
+    return info.wProcessorArchitecture == PROCESSOR_ARCHITECTURE_ARM64;
+#else
+    return info.wProcessorArchitecture == 12;
+#endif
+#elif defined(__aarch64__) || defined(__arm64__) || defined(_M_ARM64)
+    return true;
+#else
+    return false;
+#endif
+}
+
+static std::string defaultGuestArch() {
+#ifdef _WIN32
+    return hostIsArm64() ? "aarch64" : "x86_64";
+#else
+    return "x86_64";
+#endif
 }
 
 static bool fileExists(const std::string& path) {
@@ -97,11 +126,11 @@ static std::string executableDir() {
 }
 
 static std::string qemuName() {
+    std::string name = g_arm64Guest ? "qemu-system-aarch64" : "qemu-system-x86_64";
 #ifdef _WIN32
-    return "qemu-system-x86_64.exe";
-#else
-    return "qemu-system-x86_64";
+    name += ".exe";
 #endif
+    return name;
 }
 
 static bool findOnPath(const std::string& name, std::string& out) {
@@ -170,22 +199,38 @@ static std::string locateQemu(const std::string& dir) {
     return qemuName();
 }
 
-static bool canUseKvm() {
 #ifdef __linux__
+static bool canUseKvm() {
     return access("/dev/kvm", R_OK | W_OK) == 0;
-#else
-    return false;
-#endif
 }
+#endif
 
 static std::string autoAccel() {
+    if (g_arm64Guest) {
+#ifdef _WIN32
+        /* WHPX can run a native ARM64 guest on Windows 11 Arm64 (24H2+).
+           Older releases simply fail over to TCG like the x86_64 path. */
+        return hostIsArm64() ? "whpx" : "tcg";
+#elif defined(__APPLE__)
+        return hostIsArm64() ? "hvf" : "tcg";
+#elif defined(__linux__)
+        return hostIsArm64() && canUseKvm() ? "kvm" : "tcg";
+#else
+        return "tcg";
+#endif
+    }
 #ifdef __APPLE__
     /* HVF on Apple Silicon cannot accelerate x86_64 guests; use TCG. */
     return "tcg";
 #elif defined(_WIN32)
-    return "whpx";
+    /* WHPX accelerates guests of the host architecture only. An x86_64 guest
+       on Windows on Arm therefore starts under TCG. */
+    return hostIsArm64() ? "tcg" : "whpx";
+#elif defined(__linux__)
+    /* KVM on an ARM64 Linux host cannot accelerate an x86_64 guest. */
+    return !hostIsArm64() && canUseKvm() ? "kvm" : "tcg";
 #else
-    return canUseKvm() ? "kvm" : "tcg";
+    return "tcg";
 #endif
 }
 
@@ -336,6 +381,7 @@ static std::vector<std::string> buildQemuArgs(const std::string& qemuBin,
         /* QEMU accel/device modules (accel-tcg-*.so, ...) are looked up via
            the QEMU_MODULE_DIR env var; point it at the bundled modules. */
         if (fileExists(dir + "/bin/accel-tcg-x86_64.so") ||
+            fileExists(dir + "/bin/accel-tcg-aarch64.so") ||
             fileExists(dir + "/bin/accel-tcg-i386.so")) {
             setenv("QEMU_MODULE_DIR", (dir + "/bin").c_str(), 1);
         }
@@ -343,13 +389,27 @@ static std::vector<std::string> buildQemuArgs(const std::string& qemuBin,
 #endif
     args.push_back("-accel");
     if (accel == "whpx") {
-        args.push_back("whpx,kernel-irqchip=off");
+        /* The x86_64 launcher disables the guest irqchip; the Arm64 WHPX
+           path uses the accelerator defaults documented for -M virt. */
+        args.push_back(g_arm64Guest ? "whpx" : "whpx,kernel-irqchip=off");
     } else if (accel == "tcg") {
         args.push_back("tcg,tb-size=" + g_tbSize);
     } else {
         args.push_back(accel);
     }
-    if (accel == "kvm") {
+    if (g_arm64Guest) {
+        args.push_back("-machine");
+        args.push_back("virt");
+    }
+    if (g_arm64Guest) {
+        if (accel == "kvm" || accel == "hvf" || accel == "whpx") {
+            args.push_back("-cpu");
+            args.push_back("host");
+        } else {
+            args.push_back("-cpu");
+            args.push_back("max");
+        }
+    } else if (accel == "kvm") {
         args.push_back("-cpu");
         args.push_back("host");
     } else if (accel == "whpx") {
@@ -367,7 +427,9 @@ static std::vector<std::string> buildQemuArgs(const std::string& qemuBin,
     args.push_back(dir + "/vmlinuz-lite-qemu");
     args.push_back("-initrd");
     args.push_back(dir + (g_splitLayout ? kSplitInitrd : "/lite-initramfs.cpio.gz"));
-    std::string appendStr = "console=ttyS0 quiet net.ifnames=0 biosdevname=0";
+    std::string appendStr = g_arm64Guest
+        ? "console=ttyAMA0 quiet net.ifnames=0"
+        : "console=ttyS0 quiet net.ifnames=0 biosdevname=0";
     // Only old guests may need the kernel command-line fallback. Split images
     // always include fw_cfg, so keep guest arguments off QEMU's command line.
     if (!g_splitLayout) {
@@ -386,13 +448,36 @@ static std::vector<std::string> buildQemuArgs(const std::string& qemuBin,
     args.push_back("-serial");
     args.push_back("stdio");
     args.push_back("-no-reboot");
-    args.push_back("-nic");
-    const std::string model = g_splitLayout ? "virtio-net-pci" : "e1000";
-    args.push_back("user,model=" + model + ",hostfwd=tcp:" + g_host + ":" + g_hostPort + "-:" + g_guestPort);
+    /* ARM64 uses the virt machine's MMIO transports (the path verified by the
+       ARM64 guest harness). x86_64 keeps its original PCI/E1000 selection. */
+    if (g_arm64Guest) {
+        args.push_back("-netdev");
+        args.push_back("user,id=lite-net,hostfwd=tcp:" + g_host + ":" + g_hostPort + "-:" + g_guestPort);
+        args.push_back("-device");
+        args.push_back("virtio-net-device,netdev=lite-net");
+    } else {
+        args.push_back("-nic");
+        const std::string model = g_splitLayout ? "virtio-net-pci" : "e1000";
+        args.push_back("user,model=" + model + ",hostfwd=tcp:" + g_host + ":" + g_hostPort + "-:" + g_guestPort);
+    }
     const std::string data = "file=" + optionPath(dir) + "/data.img,format=raw,if=";
-    args.push_back("-drive");
-    if (g_splitLayout) {
+    if (g_arm64Guest) {
+        args.push_back("-drive");
+        args.push_back(data + "none,id=lite_data");
+        args.push_back("-device");
+        if (g_splitLayout) {
+            args.push_back("virtio-blk-device,drive=lite_data,serial=lite-data");
+            args.push_back("-drive");
+            args.push_back("file=" + optionPath(dir) + kSystemDisk +
+                           ",format=qcow2,if=none,id=lite_system,readonly=on");
+            args.push_back("-device");
+            args.push_back("virtio-blk-device,drive=lite_system,serial=lite-system");
+        } else {
+            args.push_back("virtio-blk-device,drive=lite_data");
+        }
+    } else if (g_splitLayout) {
         // The guest identifies the two volumes by serial, independent of probe order.
+        args.push_back("-drive");
         args.push_back(data + "none,id=lite_data");
         args.push_back("-device");
         args.push_back("virtio-blk-pci,drive=lite_data,serial=lite-data");
@@ -402,6 +487,7 @@ static std::vector<std::string> buildQemuArgs(const std::string& qemuBin,
         args.push_back("-device");
         args.push_back("virtio-blk-pci,drive=lite_system,serial=lite-system");
     } else {
+        args.push_back("-drive");
         args.push_back(data + "virtio");
     }
     args.push_back("-fw_cfg");
@@ -432,13 +518,14 @@ int main(int argc, char** argv) {
     g_qemuBin = getEnv("QEMU_BIN", "");
     std::string layout = getEnv("LITE_QEMU_LAYOUT", "auto");
 
+    std::string guestArch = defaultGuestArch();
     std::vector<std::string> liteArgs;
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
         bool wantsValue = (a == "--host" || a == "--host-port" || a == "--guest-port" ||
                            a == "--guest-host" || a == "--memory" || a == "--smp" ||
                            a == "--accel" || a == "--qemu-bin" || a == "--tb-size" ||
-                           a == "--layout");
+                           a == "--layout" || a == "--guest-arch");
         if (wantsValue && i + 1 == argc) {
             std::fprintf(stderr, "[run] %s requires a value\n", a.c_str());
             return 1;
@@ -455,10 +542,16 @@ int main(int argc, char** argv) {
             else if (a == "--accel") g_forcedAccel = v;
             else if (a == "--qemu-bin") g_qemuBin = v;
             else if (a == "--layout") layout = v;
+            else if (a == "--guest-arch") guestArch = v;
         } else {
             liteArgs.push_back(a);
         }
     }
+    if (guestArch != "x86_64" && guestArch != "aarch64" && guestArch != "arm64") {
+        std::fprintf(stderr, "[run] --guest-arch must be x86_64, aarch64, or arm64\n");
+        return 1;
+    }
+    g_arm64Guest = guestArch != "x86_64";
 
     // Host environment is not inherited by the guest. Forward configuration
     // through its existing argument transport; explicit guest flags win.
@@ -484,7 +577,7 @@ int main(int argc, char** argv) {
 
     std::string dir = executableDir();
     if (dir.empty()) dir = ".";
-    std::string assetDir = dir + "/qemu";
+    std::string assetDir = dir + (g_arm64Guest ? "/qemu-arm64" : "/qemu");
 
     // Resolve once, before writing guest arguments or starting any QEMU process.
     // An accelerator retry must use the same layout, even if assets change.
@@ -498,7 +591,14 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "[run] split requires both qemu%s and qemu%s\n", kSplitInitrd, kSystemDisk);
         return 1;
     }
-    std::fprintf(stderr, "[run] layout=%s\n", g_splitLayout ? "split" : "legacy");
+    std::fprintf(stderr, "[run] %s guest, layout=%s\n",
+                 g_arm64Guest ? "aarch64" : "x86_64", g_splitLayout ? "split" : "legacy");
+
+    std::string accel = g_forcedAccel.empty() ? autoAccel() : g_forcedAccel;
+    if (g_arm64Guest && accel != "whpx" && accel != "hvf" && accel != "kvm" && accel != "tcg") {
+        std::fprintf(stderr, "[run] the ARM64 guest supports --accel whpx, hvf, kvm, or tcg\n");
+        return 1;
+    }
 
     std::string qemuBin = locateQemu(assetDir);
 
@@ -515,9 +615,9 @@ int main(int argc, char** argv) {
             "            mkdir -p %s/lib %s/lib-glibc-bak\n"
             "            mv %s/bin/lib*.so* %s/lib/\n"
             "            mv %s/lib/libc.so.6 %s/lib/libm.so.6 %s/lib-glibc-bak/ 2>/dev/null\n"
-            "        * or run a system QEMU instead:  --qemu-bin /usr/bin/qemu-system-x86_64\n",
+            "        * or run a system QEMU instead:  --qemu-bin /usr/bin/%s\n",
             qemuBin.c_str(), assetDir.c_str(), assetDir.c_str(), assetDir.c_str(),
-            assetDir.c_str(), assetDir.c_str(), assetDir.c_str(), assetDir.c_str());
+            assetDir.c_str(), assetDir.c_str(), assetDir.c_str(), assetDir.c_str(), qemuName().c_str());
         return 1;
     }
 
@@ -536,7 +636,6 @@ int main(int argc, char** argv) {
         }
     }
 
-    std::string accel = g_forcedAccel.empty() ? autoAccel() : g_forcedAccel;
     bool forced = !g_forcedAccel.empty();
 
     std::fprintf(stderr, "[run] starting wrapper-lite guest (host %s, port %s -> %s, mem %sMB)\n",

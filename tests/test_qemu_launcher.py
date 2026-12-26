@@ -42,6 +42,14 @@ sys.exit(int(os.environ.get('FAKE_QEMU_EXIT', '0')))
         self.initrd = split / 'initramfs.cpio.gz'
         self.system = split / 'system.qcow2'
         self.option_dir = str(self.assets).replace(',', ',,')
+        self.arm_assets = self.work / 'qemu-arm64'
+        self.arm_assets.mkdir()
+        self.arm_split = self.arm_assets / 'split'
+        self.arm_split.mkdir()
+        self.addCleanup(shutil.rmtree, self.arm_assets)
+        self.arm_initrd = self.arm_split / 'initramfs.cpio.gz'
+        self.arm_system = self.arm_split / 'system.qcow2'
+        self.option_arm64_dir = str(self.arm_assets).replace(',', ',,')
 
     def run_launcher(self, *args, **env):
         child_env = os.environ.copy()
@@ -65,6 +73,23 @@ sys.exit(int(os.environ.get('FAKE_QEMU_EXIT', '0')))
         self.assertTrue(args[args.index('-fw_cfg') + 1].startswith(
             f'name=lite_args,file={self.option_dir}/.lite-qemu-args.'))
         self.assertIn('lite_args_b64=', args[args.index('-append') + 1])
+
+    def assert_arm64_legacy(self, args):
+        self.assertEqual(args[args.index('-initrd') + 1],
+                         str(self.arm_assets / 'lite-initramfs.cpio.gz'))
+        self.assertEqual(args[args.index('-machine') + 1], 'virt')
+        self.assertNotIn('-nic', args)
+        self.assertIn('user,id=lite-net,hostfwd=tcp:', args[args.index('-netdev') + 1])
+        self.assertIn('virtio-net-device,netdev=lite-net', args[args.index('-device') + 1])
+        self.assertEqual([args[i+1] for i, arg in enumerate(args) if arg == '-drive'], [
+            f'file={self.option_arm64_dir}/data.img,format=raw,if=none,id=lite_data'])
+        self.assertEqual([args[i+1] for i, arg in enumerate(args) if arg == '-device'], [
+            'virtio-net-device,netdev=lite-net',
+            'virtio-blk-device,drive=lite_data'])
+        self.assertTrue(args[args.index('-fw_cfg') + 1].startswith(
+            f'name=lite_args,file={self.option_arm64_dir}/.lite-qemu-args.'))
+        self.assertIn('lite_args_b64=', args[args.index('-append') + 1])
+        self.assertIn('console=ttyAMA0', args[args.index('-append') + 1])
 
     def test_split_layout_and_guest_transport(self):
         self.initrd.write_bytes(b'archive')
@@ -180,6 +205,89 @@ sys.exit(int(os.environ.get('FAKE_QEMU_EXIT', '0')))
                 self.assertEqual(args[args.index('--dns') + 1], '9.9.9.9' if cli else '1.1.1.1')
                 self.assertEqual(args[args.index('--ca-bundle') + 1],
                                  '/data/custom.pem' if cli else '/data/environment.pem')
+
+    def test_arm64_legacy_defaults_and_guest_transport(self):
+        capture = self.work / 'guest-args'
+        result = self.run_launcher('--guest-arch', 'aarch64', '--accel', 'tcg',
+                                   '--host-port', '61234', '--guest-port', '4321',
+                                   '--login', 'SENTINEL:secret', CAPTURE_GUEST_ARGS=str(capture))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('aarch64 guest, layout=legacy', result.stderr)
+        self.assertNotIn('SENTINEL', result.stdout + result.stderr)
+        args = json.loads(result.stdout)
+        self.assert_arm64_legacy(args)
+        self.assertEqual(args[args.index('-accel') + 1], 'tcg,tb-size=64')
+        self.assertEqual(args[args.index('-cpu') + 1], 'max')
+        self.assertIn('user,id=lite-net,hostfwd=tcp:127.0.0.1:61234-:4321',
+                      args[args.index('-netdev') + 1])
+        self.assertIn('SENTINEL:secret', capture.read_text().splitlines())
+        self.assertFalse(list(self.arm_assets.glob('.lite-qemu-args*')))
+
+    def test_arm64_split_layout_keeps_work_guest_transport(self):
+        self.arm_initrd.write_bytes(b'archive')
+        self.arm_system.write_bytes(b'volume')
+        capture = self.work / 'guest-args'
+        result = self.run_launcher('--guest-arch', 'arm64', '--accel', 'tcg',
+                                   CAPTURE_GUEST_ARGS=str(capture))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('aarch64 guest, layout=split', result.stderr)
+        args = json.loads(result.stdout)
+        self.assertEqual(args[args.index('-initrd') + 1], str(self.arm_initrd))
+        self.assertNotIn('-nic', args)
+        self.assertIn('user,id=lite-net,hostfwd=tcp:', args[args.index('-netdev') + 1])
+        self.assertEqual([args[i+1] for i, arg in enumerate(args) if arg == '-drive'], [
+            f'file={self.option_arm64_dir}/data.img,format=raw,if=none,id=lite_data',
+            f'file={self.option_arm64_dir}/split/system.qcow2,format=qcow2,if=none,id=lite_system,readonly=on'])
+        self.assertEqual([args[i+1] for i, arg in enumerate(args) if arg == '-device'], [
+            'virtio-net-device,netdev=lite-net',
+            'virtio-blk-device,drive=lite_data,serial=lite-data',
+            'virtio-blk-device,drive=lite_system,serial=lite-system'])
+        self.assertNotIn('lite_args_b64=', args[args.index('-append') + 1])
+        self.assertTrue(args[args.index('-fw_cfg') + 1].startswith(
+            f'name=opt/lite_args,file={self.option_arm64_dir}/.lite-qemu-args.'))
+        self.assertIn('--base-dir', capture.read_text().splitlines())
+        self.assertFalse(list(self.arm_assets.glob('.lite-qemu-args*')))
+
+    def test_arm64_explicit_accelerators_and_cpu(self):
+        for accel, expected in [('whpx', 'whpx'), ('hvf', 'hvf'), ('kvm', 'kvm')]:
+            with self.subTest(accel=accel):
+                args = self.qemu_args('--guest-arch', 'aarch64', '--accel', accel)
+                self.assertEqual(args[args.index('-accel') + 1], expected)
+                self.assertEqual(args[args.index('-cpu') + 1], 'host')
+                self.assertNotIn('tcg,tb-size=64', args)
+
+    def test_arm64_rejects_unknown_accelerator_before_launch(self):
+        result = self.run_launcher('--guest-arch', 'aarch64', '--accel', 'SENTINEL')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(result.stdout, '')
+        self.assertIn('ARM64 guest supports', result.stderr)
+        self.assertNotIn('SENTINEL', result.stderr)
+
+    def test_bad_guest_arch_fails_before_launch(self):
+        for args in (('--guest-arch',), ('--guest-arch', 'SENTINEL')):
+            result = self.run_launcher(*args)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn('--guest-arch', result.stderr)
+            self.assertNotIn('SENTINEL', result.stderr)
+            self.assertEqual(result.stdout, '')
+
+    def test_non_arm_windows_host_keeps_x86_64_guest_default(self):
+        args = self.qemu_args('--accel', 'tcg')
+        self.assertNotIn('-machine', args)
+        self.assertIn('console=ttyS0', args[args.index('-append') + 1])
+
+    def test_arm64_split_requires_both_assets(self):
+        result = self.run_launcher('--guest-arch', 'aarch64', '--layout', 'split')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(result.stdout, '')
+        self.assertIn('split requires', result.stderr)
+        self.arm_initrd.write_bytes(b'archive')
+        result = self.run_launcher('--guest-arch', 'aarch64', '--layout', 'split')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(result.stdout, '')
+        self.arm_system.write_bytes(b'volume')
+        args = self.qemu_args('--guest-arch', 'aarch64', '--layout', 'split', '--accel', 'tcg')
+        self.assertEqual(args[args.index('-initrd') + 1], str(self.arm_initrd))
 
 
 if __name__ == '__main__':

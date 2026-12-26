@@ -2,7 +2,7 @@ name: offline-checks
 
 on:
   push:
-    branches: [work, lite]
+    branches: [work, lite, windows-arm64]
   pull_request:
   workflow_dispatch:
 
