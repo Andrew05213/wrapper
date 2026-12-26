@@ -165,7 +165,7 @@ returns Unknown.
 
 ## Offline validation
 
-Install JDK 17, zip, Android SDK platform 34, build-tools 35.0.0, platform-tools
+Install JDK 21, zip, Android SDK platform 34, build-tools 35.0.0, platform-tools
 and the NDK and CMake versions above. Use Linux x86_64 and a clean, running
 Android 14 x86_64 emulator. The runner refuses to replace an existing test app.
 
