@@ -1,0 +1,84 @@
+name: android-account
+
+on:
+  push:
+    branches: [work]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  android:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v7
+      - name: Verify account source checksums
+        run: sha256sum -c android-account/SHA256SUMS
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Install Android build tools
+        run: |
+          tools="$ANDROID_HOME/cmdline-tools/latest/bin"
+          echo "$tools" >> "$GITHUB_PATH"
+          echo "$ANDROID_HOME/platform-tools" >> "$GITHUB_PATH"
+          "$tools/sdkmanager" 'ndk;27.2.12479018' 'cmake;3.22.1' 'build-tools;35.0.0' 'platforms;android-34'
+
+      - name: Build both Release ABIs and check ELF and APK alignment
+        run: bash android-account/tests/build-apk.sh
+
+      - name: Prepare a disposable Android 14 x86_64 emulator
+        run: |
+          image='system-images;android-34;default;x86_64'
+          sudo apt-get update -qq
+          sudo apt-get install -y libpulse0 libgl1 libxkbcommon0 libnss3
+          sdkmanager 'platform-tools' 'emulator' "$image"
+          export ANDROID_AVD_HOME="$RUNNER_TEMP/avd"
+          mkdir -p "$ANDROID_AVD_HOME"
+          echo "ANDROID_AVD_HOME=$ANDROID_AVD_HOME" >> "$GITHUB_ENV"
+          echo no | avdmanager create avd --name account --package "$image"
+          sudo chown "$(id -u)" /dev/kvm
+          test -w /dev/kvm
+
+      - name: Run offline account checks as an Android app
+        run: |
+          adb start-server
+          "$ANDROID_HOME/emulator/emulator" -accel-check
+          "$ANDROID_HOME/emulator/emulator" -avd account -accel on -no-window -noaudio \
+            -no-snapshot -no-boot-anim -gpu swiftshader -memory 2048 -no-metrics \
+            > "$RUNNER_TEMP/emulator.log" 2>&1 &
+          pid=$!
+          trap 'kill "$pid" 2>/dev/null || true' EXIT
+          for attempt in {1..120}; do
+            if ! kill -0 "$pid" 2>/dev/null; then
+              echo 'Emulator exited before installing the test APK'
+              tail -30 "$RUNNER_TEMP/emulator.log"
+              exit 1
+            fi
+            if [[ "$(timeout 5 adb shell getprop sys.boot_completed 2>/dev/null | tr -d '\r')" == 1 ]]; then
+              bash android-account/tests/run-apk.sh
+              exit 0
+            fi
+            sleep 2
+          done
+          echo 'Android boot timed out' >&2
+          tail -30 "$RUNNER_TEMP/emulator.log"
+          exit 1
+
+  windows-launcher:
+    runs-on: windows-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - name: Build the existing Windows launcher and check argument validation
+        shell: bash
+        run: |
+          g++ -std=c++11 -O2 -static -o wrapper-lite-qemu.exe wrapper-lite-qemu.cpp
+          rc=0
+          ./wrapper-lite-qemu.exe --layout invalid || rc=$?
+          test "$rc" -eq 1

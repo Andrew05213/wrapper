@@ -1,0 +1,6 @@
+316d5df84eae54ec9e284c42860d157be21765811091eacc053dad5ce844d697  android-account/src/main/java/dev/amdl/wrapper/AccountProvider.java
+0d0f88f18cbb9f3bed268efa7dd80bcbe5c0b4b34db718b1b1e8b49f2ea68f01  android-account/src/main/java/dev/amdl/wrapper/ActivityAuthorizer.java
+5c89a9352e5de2f0a4925f6d1e5d957b717781d44cd993a610884258ef45739b  android-account/src/main/java/dev/amdl/wrapper/SessionVault.java
+4582231c3179c1c90a1debc739a05e273aab1d12216581a4f4ab5e74ad1b2c2e  android-account/src/main/java/dev/amdl/wrapper/Storefront.java
+d602e63ac696f81d16f1980d6e33b388acc2850d837cafe6216fd123a960e6ea  android-account/src/musickit/java/dev/amdl/wrapper/MusicKitAuthorization.java
+7f976a3de8099b8e049ad3ddda1fdd29fe0f940c9fce59ed403a4cde165ddd9d  android-account/provider.cpp
