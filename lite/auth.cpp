@@ -8,7 +8,12 @@
 #include <unistd.h>
 #include <vector>
 #include <atomic>
+#include <cerrno>
+#include <chrono>
+#include <fcntl.h>
 #include <stdexcept>
+#include <sys/stat.h>
+#include <thread>
 
 namespace {
 std::mutex auth_state_mutex;
@@ -68,6 +73,29 @@ void log_diagnostics(const AuthDiagnostics& d) {
     else LOG_INFO("auth_http_status_unavailable");
 }
 
+// Wait only for a missing file. Do not block on a pipe or spend ten minutes
+// polling a path that cannot be read. The last poll includes the deadline.
+template<class Now, class SleepUntil>
+FILE* open_code_file(const char* path, bool explicit_file, Now now, SleepUntil sleep_until) {
+    const auto deadline = now() + std::chrono::seconds(explicit_file ? 600 : 60);
+    for (;;) {
+        int fd = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+        if (fd >= 0) {
+            struct stat info;
+            if (fstat(fd, &info) == 0 && S_ISREG(info.st_mode)) {
+                if (FILE* file = fdopen(fd, "r")) return file;
+            }
+            close(fd);
+            return nullptr;
+        }
+        if (errno != ENOENT && errno != EINTR) return nullptr;
+        const auto current = now();
+        if (current >= deadline) return nullptr;
+        const auto next = current + std::chrono::seconds(3);
+        sleep_until(next < deadline ? next : deadline);
+    }
+}
+
 bool read_code(std::string& code) {
     if (code_provider) return code_provider(code);
     FILE* input = nullptr;
@@ -76,9 +104,9 @@ bool read_code(std::string& code) {
     if (!g_code_from_file && isatty(STDIN_FILENO)) input = stdin;
     else {
         path = std::string(g_base_dir) + "/2fa.txt";
-        int count = 0;
-        while (!file_exists(path.c_str()) && count++ < 20) sleep(3);
-        input = fopen(path.c_str(), "r");
+        using Clock = std::chrono::steady_clock;
+        input = open_code_file(path.c_str(), g_code_from_file, Clock::now,
+            [](Clock::time_point until) { std::this_thread::sleep_until(until); });
     }
     if (!input) return false;
     bool complete = false, invalid = false;
