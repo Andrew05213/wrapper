@@ -43,8 +43,12 @@ def main():
             (stage / 'system/bin/lite').chmod(0o755)
             startup = '''/bin/busybox ip link set lo up
 /bin/busybox mkdir /data/startup
+/system/bin/lite --tls SECRET_invalid --help
+echo BAD_TLS_EXIT=$?
+/system/bin/lite --tls
+echo MISSING_TLS_EXIT=$?
 echo '{"music_token":"SECRET_fixture","storefront_id":"143441-1,29"}' > /data/startup/token_cache.json
-/system/bin/lite --debug --dns 127.0.0.1 --base-dir /data/startup &
+/system/bin/lite --debug --tls auto --dns 127.0.0.1 --base-dir /data/startup &
 server=$!
 for i in 1 2 3 4 5 6 7 8 9 10; do
     status=$(/bin/busybox wget -q -T 2 -O - http://127.0.0.1:12340/status) && break
@@ -91,6 +95,9 @@ echo AUTH_EXIT=$?
         except subprocess.TimeoutExpired:
             raise SystemExit('Guest ABI checks timed out; see the guest log')
         log = args.log.read_text(errors='replace')
+        if args.check_service and ('BAD_TLS_EXIT=1' not in log or 'MISSING_TLS_EXIT=1' not in log
+                                   or log.count('invalid_tls_mode') != 2):
+            raise SystemExit('Offline Lite TLS argument check failed')
         if args.check_service and ('SERVICE_STATUS_PASSED' not in log or 'SERVICE_EXIT=0' not in log
                                    or 'web_token_fetch_ms=' in log or 'devtoken:' in log):
             raise SystemExit('Offline Lite startup check failed; see the guest log')

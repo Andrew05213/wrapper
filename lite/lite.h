@@ -47,7 +47,11 @@ struct CurlEasy {
     bool setOptPtr(int opt, void* ptr);
     bool setOptStr(int opt, const char* str);
     bool perform();
+    bool performGet(int timeout_ms);
     long getResponseCode();
+private:
+    int transfer();
+    long infoLong(int field);
 };
 
 /* CURL option constants */
@@ -60,12 +64,18 @@ constexpr int CURLOPT_POSTFIELDSIZE = 60;
 constexpr int CURLOPT_USERAGENT   = 10018;
 constexpr int CURLOPT_POST        = 47;
 constexpr int CURLOPT_TIMEOUT_MS  = 155;
+constexpr int CURLOPT_HTTPGET = 80;
+constexpr int CURLOPT_SSLVERSION = 32;
+constexpr int CURL_SSLVERSION_TLSv1_3 = 7;
+constexpr int CURLE_SSL_CONNECT_ERROR = 35;
 constexpr int CURLOPT_SSL_VERIFYPEER = 64;
 constexpr int CURLOPT_SSL_VERIFYHOST = 81;
 constexpr int CURLOPT_CAINFO = 10065;
 constexpr int CURLOPT_FOLLOWLOCATION = 52;
 constexpr int CURLOPT_ACCEPT_ENCODING = 10102;
 constexpr int CURLINFO_RESPONSE_CODE = 0x200002;
+constexpr int CURLINFO_REQUEST_SIZE = 0x20000c;
+constexpr int CURLINFO_REDIRECT_COUNT = 0x200014;
 
 struct CurlSlist {
     void* list;

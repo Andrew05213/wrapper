@@ -3,6 +3,7 @@
 #include "logger.h"
 #include "token_cache_io.h"
 #include <cstdarg>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -40,6 +41,8 @@ CurlEasy::CurlEasy() : handle(nullptr), ok(false) {
         // Explicit CA paths fail closed at perform(), never fall back to a
         // different trust store when the requested file is missing.
         ok = ok && setOptStr(CURLOPT_CAINFO, get_ca_bundle());
+        if (network_config::settings().tls == network_config::TlsMode::Require13)
+            ok = ok && setOptInt(CURLOPT_SSLVERSION, CURL_SSLVERSION_TLSv1_3);
     }
 }
 
@@ -80,24 +83,53 @@ bool CurlEasy::setOptPtr(int opt, void* ptr) {
     return setopt && setopt(handle, opt, ptr) == 0;
 }
 
-bool CurlEasy::perform() {
-    if (!handle) return false;
+int CurlEasy::transfer() {
+    if (!ok) return -1;
     void* lib = getCurl();
-    if (!lib) return false;
+    if (!lib) return -1;
     typedef int (*curl_easy_perform_t)(void*);
     curl_easy_perform_t perf = (curl_easy_perform_t)dlsym(lib, "curl_easy_perform");
-    return perf && perf(handle) == 0;
+    return perf ? perf(handle) : -1;
 }
 
-long CurlEasy::getResponseCode() {
+bool CurlEasy::perform() {
+    return transfer() == 0;
+}
+
+bool CurlEasy::performGet(int timeout_ms) {
+    if (timeout_ms <= 0 || !setOptInt(CURLOPT_HTTPGET, 1) ||
+        !setOptInt(CURLOPT_TIMEOUT_MS, timeout_ms)) return false;
+    if (network_config::settings().tls != network_config::TlsMode::Auto) return perform();
+
+    // Only Lite-owned GETs can opt into a second handshake. A redirect may
+    // fail at TLS after the first request has already reached a server.
+    using namespace std::chrono;
+    const auto start = steady_clock::now();
+    if (!setOptInt(CURLOPT_SSLVERSION, CURL_SSLVERSION_TLSv1_3)) return false;
+    const int result = transfer();
+    if (result == 0) return true;
+    if (result != CURLE_SSL_CONNECT_ERROR || getResponseCode() != 0 ||
+        infoLong(CURLINFO_REQUEST_SIZE) != 0 || infoLong(CURLINFO_REDIRECT_COUNT) != 0)
+        return false;
+    const auto elapsed = duration_cast<milliseconds>(steady_clock::now() - start).count();
+    if (elapsed >= timeout_ms) return false;
+    return setOptInt(CURLOPT_SSLVERSION, 0) &&
+           setOptInt(CURLOPT_TIMEOUT_MS, timeout_ms - static_cast<int>(elapsed)) && perform();
+}
+
+long CurlEasy::infoLong(int field) {
     if (!handle) return -1;
     void* lib = getCurl();
     if (!lib) return -1;
-    typedef int (*curl_easy_getinfo_t)(void*, int, long*);
+    typedef int (*curl_easy_getinfo_t)(void*, int, ...);
     curl_easy_getinfo_t gi = (curl_easy_getinfo_t)dlsym(lib, "curl_easy_getinfo");
     if (!gi) return -1;
     long code = 0;
-    return gi(handle, CURLINFO_RESPONSE_CODE, &code) == 0 ? code : -1;
+    return gi(handle, field, &code) == 0 ? code : -1;
+}
+
+long CurlEasy::getResponseCode() {
+    return infoLong(CURLINFO_RESPONSE_CODE);
 }
 
 CurlSlist::~CurlSlist() {
@@ -190,10 +222,9 @@ std::string AppleApi::getDevToken() {
     curl.setOptPtr(CURLOPT_WRITEFUNCTION, (void*)&writeCallback);
     curl.setOptPtr(CURLOPT_WRITEDATA, &html);
     curl.setOptInt(CURLOPT_FOLLOWLOCATION, 1);
-    curl.setOptInt(CURLOPT_TIMEOUT_MS, 15000);
     curl.setOptStr(CURLOPT_USERAGENT, "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36");
     curl.setOptStr(CURLOPT_ACCEPT_ENCODING, "");
-    if (!curl.perform()) { LOG_WARN("devtoken: fetch music.apple.com failed"); return ""; }
+    if (!curl.performGet(15000)) { LOG_WARN("devtoken: fetch music.apple.com failed"); return ""; }
     LOG_DEBUG("dev_token_html_received");
 
     std::regex jsRe("/assets/index~[^/]+\\.js");
@@ -209,9 +240,8 @@ std::string AppleApi::getDevToken() {
     jsCurl.setOptPtr(CURLOPT_WRITEFUNCTION, (void*)&writeCallback);
     jsCurl.setOptPtr(CURLOPT_WRITEDATA, &js);
     jsCurl.setOptInt(CURLOPT_FOLLOWLOCATION, 1);
-    jsCurl.setOptInt(CURLOPT_TIMEOUT_MS, 15000);
     jsCurl.setOptStr(CURLOPT_ACCEPT_ENCODING, "");
-    if (!jsCurl.perform()) { LOG_WARN("devtoken: fetch js failed"); return ""; }
+    if (!jsCurl.performGet(15000)) { LOG_WARN("devtoken: fetch js failed"); return ""; }
     LOG_DEBUG("dev_token_script_received");
 
     std::regex tokenRe("eyJ[A-Za-z0-9-_=]+\\.[A-Za-z0-9-_=]+\\.[A-Za-z0-9-_=]+");
@@ -307,7 +337,6 @@ std::string AppleApi::getLyrics(const std::string& adamId,
     curl.setOptStr(CURLOPT_URL, url.c_str());
     curl.setOptPtr(CURLOPT_WRITEFUNCTION, (void*)&writeCallback);
     curl.setOptPtr(CURLOPT_WRITEDATA, &resp);
-    curl.setOptInt(CURLOPT_TIMEOUT_MS, 15000);
     curl.setOptStr(CURLOPT_USERAGENT, "Music/5.7 Android/10 model/Pixel6GR1YH build/1234 (dt:66)");
 
     CurlSlist headers;
@@ -316,7 +345,7 @@ std::string AppleApi::getLyrics(const std::string& adamId,
     headers.append("Origin: https://music.apple.com");
     curl.setOptPtr(CURLOPT_HTTPHEADER, headers.list);
 
-    if (!curl.perform()) { LOG_WARN("lyrics curl perform failed"); return ""; }
+    if (!curl.performGet(15000)) { LOG_WARN("lyrics curl perform failed"); return ""; }
     long lstatus = curl.getResponseCode();
     if (lstatus != 200) {
         LOG_WARN("lyrics_http_status=%ld", lstatus);

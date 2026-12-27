@@ -9,8 +9,19 @@
 
 // Configure before starting authentication or service threads, like device info.
 namespace network_config {
-struct Settings { std::string dns, ca_bundle; };
+enum class TlsMode { Default, Auto, Require13 };
+struct Settings {
+    std::string dns, ca_bundle;
+    TlsMode tls = TlsMode::Default;
+};
 inline Settings& settings() { static Settings value; return value; }
+inline bool set_tls(const std::string& value) {
+    if (value == "default") settings().tls = TlsMode::Default;
+    else if (value == "auto") settings().tls = TlsMode::Auto;
+    else if (value == "1.3") settings().tls = TlsMode::Require13;
+    else return false;
+    return true;
+}
 inline bool address(const std::string& text) {
     unsigned char bytes[16];
     return inet_pton(AF_INET, text.c_str(), bytes) == 1 ||

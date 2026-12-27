@@ -22,9 +22,12 @@ int main() {
         assert(read_library_data(data, 3, copied) && copied == "abc");
     }
     {
+        assert(network_config::set_tls("1.3"));
         CurlEasy curl;
         assert(curl.ok && curl.setOptInt(CURLOPT_POSTFIELDSIZE, 3));
         assert(curl.getResponseCode() == 0); // valid handle, no HTTP request yet
+        assert(curl.setOptInt(CURLOPT_SSLVERSION, 0));
+        assert(network_config::set_tls("default"));
     }
     {
         // Construct the SDK's local failure response with an empty message.

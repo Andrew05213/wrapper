@@ -6,6 +6,13 @@ static std::vector<std::string> servers(const std::string& text) {
     return network_config::nameservers(input);
 }
 int main() {
+    using network_config::TlsMode;
+    assert(network_config::settings().tls == TlsMode::Default);
+    assert(network_config::set_tls("auto") && network_config::settings().tls == TlsMode::Auto);
+    assert(network_config::set_tls("1.3") && network_config::settings().tls == TlsMode::Require13);
+    for (auto mode : {"", "off", "1.2", "1.3 ", "no-verify"})
+        assert(!network_config::set_tls(mode) && network_config::settings().tls == TlsMode::Require13);
+    assert(network_config::set_tls("default") && network_config::settings().tls == TlsMode::Default);
     assert(set_dns_servers(""));
     assert(servers("nameserver 10.0.2.3\n") == std::vector<std::string>{"10.0.2.3"});
     assert(servers("# nameserver 1.2.3.4\nnameserverBroken 1.2.3.4\nnameserver invalid\n") ==
