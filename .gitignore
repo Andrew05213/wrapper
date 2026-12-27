@@ -121,3 +121,5 @@ run
 run.cpp
 build-run.sh
 build-run/
+notes/
+.dsh-progress/

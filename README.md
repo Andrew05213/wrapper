@@ -2,7 +2,7 @@
 
 A lightweight single-port HTTP wrapper for Apple Music decryption.
 
-It provides five endpoints on one HTTP port: M3U8, Key, Lyrics, License, and WebPlayback.
+Lite serves six endpoints on one HTTP port, including `/status` for available storefronts.
 
 > **Recommended way to run**: use the `wrapper-lite-qemu` launcher — it boots a
 > self-contained QEMU guest and forwards the HTTP API to the host, so you don't
@@ -39,10 +39,10 @@ Build outputs:
 ./wrapper-lite-rootless --base-dir /data --host 0.0.0.0 --port 12340
 ```
 
-2FA code:
-
-- Interactive prompt when a TTY is available.
-- With `--code-from-file`, the code is read from `data/2fa.txt`.
+For interactive login, omit `--code-from-file` and enter the code at the terminal.
+With the flag, Lite waits up to 10 minutes for a regular file at
+`<base-dir>/2fa.txt` (`/data/2fa.txt` in the example). For credentials that
+should stay out of the command line, see [stdin login](docs/authentication.md#input-and-request-audit).
 
 ## Run with QEMU (recommended)
 
@@ -57,9 +57,13 @@ Android.
 c++ -std=c++11 -O2 -o wrapper-lite-qemu wrapper-lite-qemu.cpp
 
 # login first (forwards --login to the guest lite), then serve
-./wrapper-lite-qemu --login user:pass --code-from-file
+./wrapper-lite-qemu --login user:pass
 ./wrapper-lite-qemu
 ```
+
+Enter the code in the attached guest console when prompted. In QEMU,
+`--code-from-file` reads the guest's `/data/2fa.txt` on `qemu/data.img`.
+Creating a file next to the host launcher has no effect.
 
 The launcher locates the QEMU binary in this order:
 
@@ -115,10 +119,11 @@ can still inspect the container's original environment.
 
 ## HTTP API
 
-All responses use:
+Successful JSON responses include `code` and `data`. Some also include `msg`,
+as in this example from `/status`.
 
 ```json
-{"code":0,"msg":"SUCCESS","data":{...}}
+{"code":0,"msg":"SUCCESS","data":{"regions":["us"]}}
 ```
 
 | Endpoint | Method | Parameters |
@@ -140,12 +145,14 @@ Omitting `source` uses the existing playback/download selection and fallback.
 | Argument | Default | Description |
 |----------|---------|-------------|
 | `--login user:pass` | — | login, cache tokens, then exit |
-| `--code-from-file` | off | read 2FA code from file |
+| `--login-stdin` | off | read JSON credentials and verification codes from stdin |
+| `--code-from-file` | off | wait up to 600 seconds for each verification code in `<base-dir>/2fa.txt` |
 | `--host` | `127.0.0.1` | listen address |
 | `--port` | `12340` | listen port |
 | `--base-dir` | `data` | data directory |
 | `--dns` | auto | up to eight IPv4/IPv6 resolver addresses, separated by commas, semicolons or whitespace; overrides `/etc/resolv.conf` |
 | `--ca-bundle` | bundled | CA bundle for wrapper HTTP requests; an unreadable explicit path fails rather than choosing another trust store |
+| `--tls` | `default` | keep libcurl negotiation, use `auto` to prefer TLS 1.3 on Web GETs, or require TLS 1.3 with `1.3` |
 | `--device-info` | auto | override the entire device-info string (see [Device info](#device-info)) |
 | `--proxy` | — | proxy URL |
 | `--debug` | off | debug logging; TLS verification remains enabled |
@@ -153,6 +160,19 @@ Omitting `source` uses the existing playback/download selection and fallback.
 | `--log-file` | — | log file path |
 | `--token-refresh-interval` | `1800` | background refresh interval in seconds |
 | `--cors` | off | send CORS headers (`Access-Control-Allow-Origin: *`) and answer `OPTIONS` preflights so browser pages on any origin can call the API; the API has no authentication, so only enable it on instances you trust to be reachable |
+
+### TLS modes
+
+`--tls` applies to Lite's own Web requests. The Store SDK keeps its own TLS
+settings. All modes verify certificates and hostnames.
+
+- `default` preserves libcurl's existing negotiation.
+- `auto` tries TLS 1.3 first for developer-token page/script and lyrics GETs.
+  On a TLS connection error, Lite can retry once with libcurl's default within
+  the original timeout, only if no request bytes, HTTP response code or redirects
+  were observed. Certificate verification failures do not trigger a retry.
+  POSTs keep default negotiation and receive no additional attempts.
+- `1.3` requires TLS 1.3 or newer for both GETs and POSTs without fallback.
 
 ## Device info
 

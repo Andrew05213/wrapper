@@ -13,6 +13,11 @@ detachment, exceptions, the 32-stream capacity and idle recovery; bounded binary
 token data; long-password 2FA input; actual HTTP status/body-size options; and
 certificate/hostname verification against local fixtures. The HTTP/TLS fixtures
 use loopback sockets only and need no account or external service.
+The file-code tests use a simulated monotonic clock to cover 60- and 600-second
+deadlines and reject blocking pipes. Loopback tests count TLS handshakes and
+HTTP requests separately, including TLS 1.2 fallback, certificate failures,
+redirects and POSTs. The isolated guest checks argument handling and bundled
+libcurl options without making external connections.
 
 They first verify the pinned runtime hashes, including the bundled CA trust store,
 with `tests/verify_library_hashes.sh`.

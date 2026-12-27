@@ -591,7 +591,8 @@ static void print_usage() {
     LOG_INFO("            [--device-info STR] [--base-dir data] [--proxy URL] [--debug]");
     LOG_INFO("            [--log-level debug|info|warn|error] [--log-file PATH]");
     LOG_INFO("            [--token-refresh-interval SECONDS] [--cors]");
-    LOG_INFO("            [--dns ip[,ip...]] [--ca-bundle PATH]");
+    LOG_INFO("            [--dns ip[,ip...]] [--ca-bundle PATH] [--tls default|auto|1.3]");
+    LOG_INFO("            [--code-from-file] (wait up to 10 minutes for 2fa.txt)");
 }
 
 static LogLevel parse_log_level(const std::string& s) {
@@ -641,6 +642,12 @@ int main(int argc, char* argv[]) {
         else if (arg == "--base-dir" && i + 1 < cmdline_args.size()) g_base_dir = cmdline_args[++i];
         else if (arg == "--dns" && i + 1 < cmdline_args.size()) g_dns_servers = cmdline_args[++i];
         else if (arg == "--ca-bundle" && i + 1 < cmdline_args.size()) g_ca_bundle = cmdline_args[++i];
+        else if (arg == "--tls") {
+            if (i + 1 >= cmdline_args.size() || !network_config::set_tls(cmdline_args[++i])) {
+                LOG_ERROR("invalid_tls_mode");
+                return 1;
+            }
+        }
         else if (arg == "--help" || arg == "-h") {
             print_usage();
             return 0;

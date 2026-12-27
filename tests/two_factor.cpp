@@ -42,6 +42,39 @@ int main() {
     assert(mkdtemp(directory));
     snprintf(g_base_dir, sizeof(g_base_dir), "%s", directory);
     const std::string path = std::string(directory) + "/2fa.txt";
+    // Run the production poll loop without sleeping or sending credentials.
+    using namespace std::chrono;
+    steady_clock::time_point start{}, current{};
+    int publish_at = 0;
+    auto now = [&] { return current; };
+    auto wait = [&](steady_clock::time_point target) {
+        assert(target > current && target - current <= seconds(3));
+        current = target;
+        assert(current - start <= seconds(600));
+        if (current - start == seconds(publish_at)) {
+            FILE* file = fopen(path.c_str(), "w");
+            assert(file);
+            fputs("123456", file);
+            fclose(file);
+        }
+    };
+    for (bool explicit_file : {false, true}) {
+        current = start;
+        assert(!open_code_file(path.c_str(), explicit_file, now, wait));
+        assert(current - start == seconds(explicit_file ? 600 : 60));
+    }
+    for (int at : {63, 600}) {
+        current = start;
+        publish_at = at;
+        FILE* file = open_code_file(path.c_str(), true, now, wait);
+        assert(file && fgetc(file) == '1' && current - start == seconds(at));
+        fclose(file);
+        assert(remove(path.c_str()) == 0);
+    }
+    current = start;
+    assert(mkfifo(path.c_str(), 0600) == 0);
+    assert(!open_code_file(path.c_str(), true, now, wait) && current == start);
+    assert(remove(path.c_str()) == 0);
     struct shared_ptr request = {&submitted, nullptr};
     for (size_t length : {8u, 58u, 64u, 4096u}) {
         const std::string password(length, 'x');

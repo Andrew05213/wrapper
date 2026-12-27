@@ -345,6 +345,14 @@ Return a fresh six-digit code, or false to cancel. The provider must not modify
   and trailing data are rejected. This generic transport accepts only those
   credential fields: downstream `storeBinding` is rejected rather than silently
   discarded. AMDL should retain its own binding-aware transport.
+* With `--code-from-file`, each challenge waits up to 600 seconds for a
+  regular file. Publish a complete six-digit code by renaming a private
+  temporary file into place. Lite checks every three seconds and removes the
+  file after reading, even if the code is invalid. The wait does not extend
+  the server's code validity period. Without this flag, `--login` uses a TTY
+  when available and otherwise keeps its 60-second file wait. Stdin JSON,
+  registered code providers and AuthInteraction v1 keep their own input and
+  timeout rules.
 * The native AuthenticateRequest obtains the `authenticateAccount` URL from
   its URL bag and builds an XML plist POST. The guest fixture passes a synthetic
   URL directly to `_makeMessage`, then decodes the generated plist to compare

@@ -28,7 +28,13 @@ class CurlOptionsTests(unittest.TestCase):
                         '-addext', 'subjectAltName=DNS:localhost'],
                        check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
-    def request(self, tls=False, trusted=False, host='localhost', debug=False, ca_bundle=None):
+    def request(self, tls=False, trusted=False, host='localhost', debug=False, ca_bundle=None,
+                mode='default', method='POST', tls12=False, redirect=False):
+        self.requests = []
+        self.handshakes = 0
+        self.versions = []
+        fixture = self
+
         class Handler(http.server.BaseHTTPRequestHandler):
             def handle(self):
                 try:
@@ -37,6 +43,7 @@ class CurlOptionsTests(unittest.TestCase):
                     pass  # expected when curl rejects this fixture's certificate
 
             def do_POST(self):
+                fixture.requests.append('POST')
                 body = self.rfile.read(int(self.headers.get('Content-Length', '0')))
                 self.send_response(201)
                 reply = b'ok' if body == b'a\x00b' else b'wrong-length'
@@ -44,21 +51,46 @@ class CurlOptionsTests(unittest.TestCase):
                 self.end_headers()
                 self.wfile.write(reply)
 
+            def do_GET(self):
+                fixture.requests.append('GET')
+                if redirect and self.path == '/':
+                    self.send_response(302)
+                    self.send_header('Location', '/next')
+                else:
+                    self.send_response(200)
+                self.send_header('Content-Length', '0')
+                self.end_headers()
+
             def log_message(self, *_):
                 pass
 
-        server = http.server.ThreadingHTTPServer(('127.0.0.1', 0), Handler)
+        class Server(http.server.ThreadingHTTPServer):
+            def get_request(self):
+                sock, addr = super().get_request()
+                if not tls:
+                    return sock, addr
+                fixture.handshakes += 1
+                # A redirect can fail during a *later* handshake.
+                ctx = legacy if tls12 or (redirect and fixture.handshakes > 1) else context
+                sock.settimeout(4)
+                sock = ctx.wrap_socket(sock, server_side=True)
+                fixture.versions.append(sock.version())
+                return sock, addr
+
+        server = Server(('127.0.0.1', 0), Handler)
         if tls:
             context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-            context.load_cert_chain(self.work / 'cert.pem', self.work / 'key.pem')
-            server.socket = context.wrap_socket(server.socket, server_side=True)
-        thread = threading.Thread(target=server.serve_forever, daemon=True)
+            legacy = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            legacy.maximum_version = ssl.TLSVersion.TLSv1_2
+            for ctx in (context, legacy):
+                ctx.load_cert_chain(self.work / 'cert.pem', self.work / 'key.pem')
+        thread = threading.Thread(target=server.serve_forever, args=(0.05,), daemon=True)
         thread.start()
         try:
             env = os.environ.copy()
             env['SSL_CERT_FILE'] = str(self.work / ('cert.pem' if trusted else 'missing.pem'))
             url = f'{"https" if tls else "http"}://{host}:{server.server_port}/'
-            command = [str(self.binary), '1' if debug else '0', url]
+            command = [str(self.binary), '1' if debug else '0', url, mode, method]
             if ca_bundle is not None:
                 command.append(str(ca_bundle))
             result = subprocess.run(command,
@@ -80,8 +112,36 @@ class CurlOptionsTests(unittest.TestCase):
         self.assertEqual(self.request(tls=True, trusted=True), '1 201 ok')
         self.assertEqual(self.request(tls=True, trusted=True, host='127.0.0.1'), '0 0')
 
-    def test_debug_remains_explicit_opt_out(self):
-        self.assertEqual(self.request(tls=True, debug=True), '1 201 ok')
+    def test_debug_keeps_verification_enabled(self):
+        self.assertEqual(self.request(tls=True, debug=True), '0 0')
+
+    def test_optional_tls13_get_and_bounded_fallback(self):
+        for mode in ('auto', '1.3'):
+            self.assertEqual(self.request(tls=True, trusted=True, method='GET', mode=mode), '1 200')
+            self.assertEqual(self.versions, ['TLSv1.3'])
+        self.assertEqual(self.request(tls=True, trusted=True, method='GET', mode='auto',
+                                      tls12=True), '1 200')
+        self.assertEqual(self.handshakes, 2)
+        self.assertEqual(self.versions, ['TLSv1.2'])
+        self.assertEqual(self.requests, ['GET'])
+        self.assertEqual(self.request(tls=True, trusted=True, method='GET', mode='1.3',
+                                      tls12=True), '0 0')
+        self.assertEqual((self.handshakes, self.requests), (1, []))
+
+    def test_no_fallback_on_certificate_errors_or_redirects(self):
+        for mode in ('auto', '1.3'):
+            self.assertEqual(self.request(tls=True, method='GET', mode=mode), '0 0')
+            self.assertEqual((self.handshakes, self.requests), (1, []))
+        self.assertTrue(self.request(tls=True, trusted=True, method='GET', mode='auto',
+                                     redirect=True).startswith('0 '))
+        self.assertEqual((self.handshakes, self.requests), (2, ['GET']))
+
+    def test_post_is_never_retried(self):
+        for mode in ('default', 'auto'):
+            self.assertEqual(self.request(tls=True, trusted=True, tls12=True, mode=mode), '1 201 ok')
+            self.assertEqual((self.handshakes, self.requests), (1, ['POST']))
+        self.assertEqual(self.request(tls=True, trusted=True, tls12=True, mode='1.3'), '0 0')
+        self.assertEqual((self.handshakes, self.requests), (1, []))
 
     def test_explicit_ca_overrides_legacy_environment(self):
         self.assertEqual(self.request(tls=True, ca_bundle=self.work / 'cert.pem'), '1 201 ok')
