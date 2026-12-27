@@ -1,0 +1,2 @@
+# The root ignore rule for the wrapper executable also matches the Java package.
+!**/dev/amdl/wrapper/

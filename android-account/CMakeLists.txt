@@ -1,0 +1,28 @@
+cmake_minimum_required(VERSION 3.22.1)
+project(wrapper_android_account LANGUAGES CXX)
+option(WRAPPER_ANDROID_ACCOUNT "Build the in-process Android account provider" OFF)
+option(WRAPPER_ACCOUNT_TESTS "Build the offline instrumentation JNI library" OFF)
+if(NOT WRAPPER_ANDROID_ACCOUNT)
+    return()
+endif()
+# The NDK's default toolchain reports CMAKE_SYSTEM_VERSION=1.
+if(NOT ANDROID OR NOT ANDROID_NATIVE_API_LEVEL OR ANDROID_NATIVE_API_LEVEL LESS 26)
+    message(FATAL_ERROR "Use the Android toolchain with API 26 or newer")
+endif()
+if(NOT ANDROID_ABI MATCHES "^(arm64-v8a|x86_64)$")
+    message(FATAL_ERROR "Supported Android ABIs are arm64-v8a and x86_64")
+endif()
+
+# A consuming JNI target should use its own provider.h and link auth_interaction.cpp once.
+set(WRAPPER_PROVIDER_INCLUDE "${CMAKE_CURRENT_SOURCE_DIR}/contract" CACHE PATH "Directory containing the consuming app's provider.h")
+set(auth_dir "${CMAKE_CURRENT_SOURCE_DIR}/../lite")
+add_library(wrapper_android_account STATIC provider.cpp)
+target_include_directories(wrapper_android_account PUBLIC "${WRAPPER_PROVIDER_INCLUDE}" "${auth_dir}")
+target_compile_features(wrapper_android_account PUBLIC cxx_std_17)
+set_target_properties(wrapper_android_account PROPERTIES POSITION_INDEPENDENT_CODE ON)
+target_link_options(wrapper_android_account INTERFACE "-Wl,-z,max-page-size=16384")
+
+if(WRAPPER_ACCOUNT_TESTS)
+    add_library(account_test SHARED tests/native_test.cpp "${auth_dir}/auth_interaction.cpp")
+    target_link_libraries(account_test PRIVATE wrapper_android_account)
+endif()

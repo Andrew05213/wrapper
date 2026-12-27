@@ -1,0 +1,16 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="dev.amdl.wrapper.test">
+    <!-- One disposable package, no network permission or external identity. -->
+    <uses-sdk android:minSdkVersion="26" android:targetSdkVersion="34" />
+    <application android:allowBackup="false" android:extractNativeLibs="true">
+        <activity android:name="dev.amdl.wrapper.ActivityAuthorizer$ResultActivity"
+            android:exported="false" />
+        <activity android:name="dev.amdl.wrapper.AccountInstrumentation$Host"
+            android:exported="false" />
+        <activity android:name="dev.amdl.wrapper.AccountInstrumentation$Consent"
+            android:exported="false" />
+    </application>
+    <instrumentation
+        android:name="dev.amdl.wrapper.AccountInstrumentation"
+        android:targetPackage="dev.amdl.wrapper.test" />
+</manifest>
